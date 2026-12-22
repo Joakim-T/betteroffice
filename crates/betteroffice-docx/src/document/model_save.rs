@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use docx_parse::serializer::{S13SaveRequest, SerializerDeterminism};
@@ -28,11 +29,16 @@ impl Document {
             options.modified_by,
             None,
         );
-        let matches = self.model_matches_source(&request);
+        let matches = self.session_styles.is_none() && self.model_matches_source(&request);
+        let mut parts = Cow::Borrowed(self.original_parts.as_slice());
+        if let Some((path, styles)) = &self.session_styles
+            && let Some((_, part)) = parts.to_mut().iter_mut().find(|(part, _)| part == path)
+        {
+            part.clone_from(styles);
+        }
         #[cfg(test)]
         super::session_save_tests::count_package_write();
-        let (bytes, report) =
-            write_docx_s13_parts_with_report(request, &self.original_parts, None)?;
+        let (bytes, report) = write_docx_s13_parts_with_report(request, &parts, None)?;
         if matches && self.package_metadata_matches(&bytes) {
             return Ok(SaveReport {
                 bytes: self.source.clone(),

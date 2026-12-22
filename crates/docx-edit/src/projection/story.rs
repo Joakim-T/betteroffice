@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use docx_parse::BlockContent;
+use docx_parse::document::get_paragraph_text;
 use docx_parse::inline::{ComplexField, InlineNode, Run, RunContent, field_run_digest};
 use docx_parse::paragraph::{Paragraph, ParagraphContent, TrackedChangeInfo, TrackedInline};
 use docx_parse::s9::S9DocumentBodyWire;
@@ -171,10 +172,54 @@ pub(super) fn project(
         finish_paragraph(context, &mut story, &items, None, None, None)?;
     }
     raw_blocks.finish(&mut story);
+    if context.saves_auxiliary_root(id) {
+        restore_opening_note_marks(&context.source.blocks, &mut story);
+    }
     for hook in HOOKS {
         hook.finish_story(context, &mut story)?;
     }
     Ok(story.result)
+}
+
+/// Moves a note's number marks to its first paragraph once the one holding them is gone, and
+/// defers them when that paragraph keeps its source bytes.
+fn restore_opening_note_marks(source: &[BlockContent], story: &mut StoryPosition<'_>) {
+    fn paragraphs(blocks: &[BlockContent]) -> impl Iterator<Item = &Arc<Paragraph>> {
+        blocks.iter().filter_map(|block| match block {
+            BlockContent::Paragraph(paragraph) => Some(paragraph),
+            _ => None,
+        })
+    }
+    let holds_marks = |paragraph: &Arc<Paragraph>| fields_dispatch::note_marks(paragraph) > 0;
+    let Some(opening) = paragraphs(source).find(|paragraph| holds_marks(paragraph)) else {
+        return;
+    };
+    if paragraphs(&story.result.blocks).any(holds_marks)
+        || paragraphs(&story.result.blocks)
+            .any(|paragraph| paragraph.source_ordinal == opening.source_ordinal)
+    {
+        return;
+    }
+    let marks = fields_dispatch::leading_note_marks(opening);
+    let first = story
+        .result
+        .blocks
+        .iter_mut()
+        .find_map(|block| match block {
+            BlockContent::Paragraph(paragraph) => Some(paragraph),
+            _ => None,
+        });
+    if let Some((marks, first)) = marks.zip(first)
+        && paragraphs(source)
+            .find(|paragraph| paragraph.source_ordinal == first.source_ordinal)
+            .is_none_or(|paragraph| get_paragraph_text(paragraph) != get_paragraph_text(first))
+    {
+        Arc::make_mut(first).content.splice(0..0, marks);
+    } else {
+        story
+            .result
+            .defer(ProjectionFamily::Fields, "noteMarks", story.id, None);
+    }
 }
 
 fn relocated_breaks(
@@ -400,10 +445,14 @@ fn finish_paragraph(
         return Ok(());
     }
     if let Some(source) = source {
+        if context.saves_auxiliary_root(story.id)
+            && let Some(marks) = fields_dispatch::leading_note_marks(source)
+        {
+            content.splice(0..0, marks);
+        }
         carry_side_markers(story, &mut content, &source.content);
     }
-    if context.native_save
-        && story.id == "body"
+    if context.saves_root(story.id)
         && source.is_some()
         && matches!(attrs.get("_originalFormatting"), Some(Any::Map(_)))
         && let Some(kind) = context
@@ -443,7 +492,7 @@ fn lower_items(
     source_key: Option<&str>,
 ) -> Result<Vec<ParagraphContent>, ProjectionError> {
     let authored = runs::AuthoredRuns::new(source, attrs)?;
-    fields_dispatch::defer_boundary_content(story, attrs, &authored);
+    fields_dispatch::defer_boundary_content(context, story, attrs, &authored, source);
     let plain = |item: &PlacedSegment| {
         item.projected.is_none()
             && matches!(item.segment.content, SegmentContent::Text(_))
@@ -627,8 +676,7 @@ fn lower_items(
                     },
                 )? {
                     Lowered::Deferred
-                        if context.native_save
-                            && story.id == "body"
+                        if context.saves_root(story.id)
                             && matches!(kind.as_str(), "field" | "tab" | "break" | "noteRef")
                             && attr_string(payload, "modelKind") != Some("commentReference") =>
                     {

@@ -4,8 +4,11 @@ use betteroffice_docx::{
     ChangeTarget, Document, EditCtx, EditError, EditRequest, Error, ParseLimits, SessionSaveError,
     get_paragraph_text,
 };
-use docx_edit::save::session::Unsupported;
-use docx_edit::{EditingDoc, MAX_UPDATE_BYTES, UndoSession, seed_from_docx_with_generation};
+use docx_edit::save::session::{SessionSaveOptions, Unsupported};
+use docx_edit::{
+    EditingDoc, FormatPolicy, MAX_UPDATE_BYTES, Position, StoryRange, UndoSession,
+    seed_from_docx_with_generation,
+};
 use ooxml_fidelity::{element_census, losses};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -912,8 +915,10 @@ fn textbox_replacement_is_refused_in_collaboration() {
     assert_eq!(a.save().unwrap(), source);
 }
 
-#[test]
-fn an_anchored_comment_is_refused_at_collaborative_open() {
+const COMMENTED: &str = r#"<w:commentRangeStart w:id="7"/><w:r><w:t>Epsilon plain</w:t></w:r><w:commentRangeEnd w:id="7"/><w:r><w:commentReference w:id="7"/></w:r>"#;
+
+/// The package with a comment around the text of its second paragraph.
+fn commented_parts() -> BTreeMap<String, Vec<u8>> {
     let mut parts = parts(&package());
     edit_part(&mut parts, "[Content_Types].xml", |xml| {
         xml.replace("</Types>", r#"<Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/></Types>"#)
@@ -922,22 +927,427 @@ fn an_anchored_comment_is_refused_at_collaborative_open() {
         xml.replace("</Relationships>", r#"<Relationship Id="rIdComments" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/></Relationships>"#)
     });
     edit_part(&mut parts, "word/document.xml", |xml| {
-        xml.replace(
-            "<w:r><w:t>Epsilon plain</w:t></w:r>",
-            r#"<w:commentRangeStart w:id="7"/><w:r><w:t>Epsilon plain</w:t></w:r><w:commentRangeEnd w:id="7"/><w:r><w:commentReference w:id="7"/></w:r>"#,
-        )
+        xml.replace("<w:r><w:t>Epsilon plain</w:t></w:r>", COMMENTED)
     });
     parts.insert("word/comments.xml".to_owned(), format!(
-        r#"<w:comments {NS}><w:comment w:id="7" w:author="Ann"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:comment></w:comments>"#,
+        r#"<w:comments {NS}><w:comment w:id="7" w:author="Ann" w:done="1"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:comment><w:comment w:id="8" w:author="Bo" w:parentId="7"><w:p><w:r><w:t>Unanchored reply</w:t></w:r></w:p></w:comment></w:comments>"#,
     ).into_bytes());
-    let source = rezip(parts);
-    assert!(Document::open(&source).is_ok());
-    assert!(matches!(
-        Document::open_collaborative(&source, 7),
-        Err(Error::SessionSave(SessionSaveError::Unsupported(
-            Unsupported::Comments
-        )))
-    ));
+    parts
+}
+
+fn assert_comments_refused<T>(result: Result<T, Error>, label: &str) {
+    match result {
+        Err(Error::SessionSave(SessionSaveError::Unsupported(Unsupported::Comments))) => {}
+        Err(error) => panic!("{label}: {error:?}"),
+        Ok(_) => panic!("{label}: accepted"),
+    }
+}
+
+#[test]
+fn replicas_edit_beside_a_comment_and_save_it_untouched() {
+    let source = rezip(commented_parts());
+    let mut a = Document::open_collaborative(&source, 7).unwrap();
+    let mut b = Document::open_collaborative(&source, 8).unwrap();
+    edit(&mut a, json!([insert_text("1A000006", " by a")]));
+    edit(&mut b, json!([insert_text("1A000004", " by b")]));
+    assert!(sync(&a, &mut b));
+    assert!(sync(&b, &mut a));
+    assert_converged(&a, &b);
+    let mut restarted = Document::open_collaborative(&source, 9).unwrap();
+    let state = a.encode_state_as_update_v1().unwrap();
+    assert!(restarted.apply_update_v1(&state).unwrap());
+
+    let mut expected = commented_parts();
+    edit_part(&mut expected, "word/document.xml", |xml| {
+        xml.replace("Eta plain", "Eta plain by a")
+            .replace("Delta untouched", "Delta untouched by b")
+    });
+    for document in [&a, &b, &restarted] {
+        let saved = document.save().unwrap();
+        assert_eq!(parts(&saved), expected);
+        assert!(Document::open_collaborative(&saved, 7).is_ok());
+    }
+}
+
+/// [`commented_parts`] with the thread and its resolution as Word stores them.
+fn threaded_parts() -> BTreeMap<String, Vec<u8>> {
+    let mut parts = commented_parts();
+    edit_part(&mut parts, "[Content_Types].xml", |xml| {
+        xml.replace("</Types>", r#"<Override PartName="/word/commentsExtended.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"/></Types>"#)
+    });
+    edit_part(&mut parts, "word/_rels/document.xml.rels", |xml| {
+        xml.replace("</Relationships>", r#"<Relationship Id="rIdThreads" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="commentsExtended.xml"/></Relationships>"#)
+    });
+    let comment = |id: u32, author: &str, text: &str| {
+        format!(
+            r#"<w:comment w:id="{id}" w:author="{author}"><w:p w14:paraId="1B00000{id}"><w:r><w:t>{text}</w:t></w:r></w:p></w:comment>"#
+        )
+    };
+    let comments = format!(
+        "<w:comments {NS}>{}{}</w:comments>",
+        comment(7, "Ann", "Note"),
+        comment(8, "Bo", "Reply")
+    );
+    parts.insert("word/comments.xml".to_owned(), comments.into_bytes());
+    parts.insert(
+        "word/commentsExtended.xml".to_owned(),
+        br#"<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"><w15:commentEx w15:paraId="1B000007" w15:done="1"/><w15:commentEx w15:paraId="1B000008" w15:paraIdParent="1B000007" w15:done="0"/></w15:commentsEx>"#.to_vec(),
+    );
+    parts
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct HeldComment {
+    id: f64,
+    author: String,
+    done: bool,
+    parent_id: Option<f64>,
+    text: String,
+}
+
+/// The comments in the document's model.
+fn comments(document: &Document) -> Vec<HeldComment> {
+    let comments = document.model().body.comments.iter().flatten();
+    comments
+        .map(|comment| HeldComment {
+            id: comment.id,
+            author: comment.author.clone(),
+            done: comment.done.unwrap_or(false),
+            parent_id: comment.parent_id,
+            text: comment.content.iter().map(get_paragraph_text).collect(),
+        })
+        .collect()
+}
+
+/// The ids Word knows a comment by besides its `w:id`.
+#[derive(Debug, PartialEq)]
+struct CommentIds {
+    para_id: Option<String>,
+    durable_id: Option<String>,
+    paragraphs: Vec<Option<String>>,
+}
+
+/// Those of each comment in the document's model.
+fn comment_ids(document: &Document) -> Vec<CommentIds> {
+    let comments = document.model().body.comments.iter().flatten();
+    comments
+        .map(|comment| CommentIds {
+            para_id: comment.para_id.clone(),
+            durable_id: comment.durable_id.clone(),
+            paragraphs: comment
+                .content
+                .iter()
+                .map(|paragraph| paragraph.para_id.clone())
+                .collect(),
+        })
+        .collect()
+}
+
+/// The text between the range markers of comment `id`.
+fn selected(xml: &str, id: f64) -> String {
+    let between = |from: &str, to: &str| {
+        let (_, rest) = xml
+            .split_once(from)
+            .unwrap_or_else(|| panic!("{from}: {xml}"));
+        rest.split_once(to).unwrap().0.to_owned()
+    };
+    let inner = between(
+        &format!(r#"<w:commentRangeStart w:id="{id}"/>"#),
+        &format!(r#"<w:commentRangeEnd w:id="{id}"/>"#),
+    );
+    inner
+        .split('<')
+        .filter_map(|tag| tag.split_once('>').or(Some(("", tag))))
+        .map(|(_, text)| text)
+        .collect()
+}
+
+fn apply_state(document: &mut Document, peer: &EditingDoc) {
+    let state = peer.encode_state_as_update_v1();
+    assert!(document.apply_update_v1(&state).unwrap());
+}
+
+/// Saves `document` and checks that the file reads back as the model it adopted, with everything
+/// beside its comments and their paragraph untouched.
+fn assert_saved_as_adopted(document: &Document, source: &[u8], label: &str) -> Vec<u8> {
+    let saved = document.save().unwrap();
+    let reopened = Document::open_collaborative(&saved, 9).unwrap();
+    assert_eq!(comments(&reopened), comments(document), "{label}");
+    assert_eq!(comment_ids(&reopened), comment_ids(document), "{label}");
+    assert_eq!(texts(&reopened), texts(document), "{label}");
+    let (before, after) = (parts(source), parts(&saved));
+    assert_eq!(
+        after["word/header1.xml"], before["word/header1.xml"],
+        "{label}"
+    );
+    assert!(document_xml(&saved).contains(UNTOUCHED), "{label}");
+    saved
+}
+
+#[test]
+fn a_sequence_of_comment_changes_saves_as_the_adopted_model() {
+    let source = rezip(threaded_parts());
+    let mut document = Document::open_collaborative(&source, 7).unwrap();
+    edit(&mut document, json!([insert_text("1A000005", " beside")]));
+    let saved = assert_saved_as_adopted(&document, &source, "beside the range");
+    assert_eq!(selected(&document_xml(&saved), 7.0), "Epsilon plain");
+    for part in ["word/comments.xml", "word/commentsExtended.xml"] {
+        assert_eq!(parts(&saved)[part], parts(&source)[part], "{part}");
+    }
+
+    let peer = raw_peer(&source, 20);
+    peer.apply_update_v1(&document.encode_state_as_update_v1().unwrap())
+        .unwrap();
+    let ctx = EditCtx::local(REVIEWER, DATE);
+    let inside = Position::new("body", "Alpha bold|Epsilon".len() as u32);
+    peer.insert_text(&ctx, inside, " very", FormatPolicy::Inherit)
+        .unwrap();
+    apply_state(&mut document, &peer);
+    let saved = assert_saved_as_adopted(&document, &source, "inside the range");
+    assert_eq!(selected(&document_xml(&saved), 7.0), "Epsilon very plain");
+
+    let note = |done| HeldComment {
+        id: 7.0,
+        author: "Ann".to_owned(),
+        done,
+        parent_id: None,
+        text: "Note".to_owned(),
+    };
+    let reply = HeldComment {
+        id: 8.0,
+        author: "Bo".to_owned(),
+        done: false,
+        parent_id: Some(7.0),
+        text: "Reply".to_owned(),
+    };
+    for done in [false, true, false] {
+        let patch = BTreeMap::from([("done".to_owned(), done.into())]);
+        peer.update_comment_metadata("7", patch).unwrap();
+        apply_state(&mut document, &peer);
+        assert_eq!(comments(&document), [note(done), reply.clone()]);
+        assert_saved_as_adopted(&document, &source, "resolution");
+    }
+    for (id, left) in [("8", vec![note(false)]), ("7", vec![])] {
+        let remove = docx_edit::RawOp::RemoveComment { id: id.to_owned() };
+        peer.apply_raw_ops("body", vec![remove], &ctx).unwrap();
+        apply_state(&mut document, &peer);
+        assert_eq!(comments(&document), left, "{id}");
+        assert_saved_as_adopted(&document, &source, id);
+    }
+    let saved = document.save().unwrap();
+    assert!(!document_xml(&saved).contains("<w:comment"));
+
+    let mut restarted = Document::open_collaborative(&source, 10).unwrap();
+    apply_state(&mut restarted, &peer);
+    assert_eq!(restarted.model(), document.model());
+    assert_eq!(parts(&restarted.save().unwrap()), parts(&saved));
+}
+
+#[test]
+fn a_first_comment_and_its_reply_save_into_a_package_without_comments() {
+    let source = package();
+    let mut document = Document::open_collaborative(&source, 7).unwrap();
+    let peer = raw_peer(&source, 20);
+    let start = "Alpha bold|Epsilon ".len() as u32;
+    let range = [StoryRange::new("body", start, start + 5)];
+    let first = peer
+        .add_comment(&range, "Ann", DATE, "Note".into())
+        .unwrap();
+    apply_state(&mut document, &peer);
+    let saved = assert_saved_as_adopted(&document, &source, "first comment");
+    let held = comments(&document);
+    let [note] = held.as_slice() else {
+        panic!("{held:?}");
+    };
+    assert_eq!((note.done, note.parent_id), (false, None));
+    assert_eq!(note.text, "Note");
+    assert_eq!(selected(&document_xml(&saved), note.id), "plain");
+    assert_ids_generated(&document);
+
+    let reply = peer
+        .add_comment(&range, "Bo", DATE, "Reply".into())
+        .unwrap();
+    let patch = BTreeMap::from([("parentId".to_owned(), first.as_str().into())]);
+    peer.update_comment_metadata(&reply, patch).unwrap();
+    apply_state(&mut document, &peer);
+    let saved = assert_saved_as_adopted(&document, &source, "reply");
+    let held = comments(&document);
+    assert_eq!(held.len(), 2);
+    let by = |author: &str| held.iter().find(|held| held.author == author).unwrap();
+    assert_eq!(by("Bo").parent_id, Some(by("Ann").id));
+    for comment in &held {
+        assert_eq!(selected(&document_xml(&saved), comment.id), "plain");
+    }
+    assert_ids_generated(&document);
+
+    let ids = comment_ids(&document);
+    document.model_mut();
+    let saved = Document::open(&document.save().unwrap()).unwrap();
+    assert_eq!(comments(&saved), held);
+    assert_eq!(comment_ids(&saved), ids, "a save of the model keeps them");
+}
+
+/// Every comment of the model holds the ids its save generated.
+fn assert_ids_generated(document: &Document) {
+    for ids in comment_ids(document) {
+        assert!(ids.para_id.is_some() && ids.durable_id.is_some(), "{ids:?}");
+        assert_eq!(ids.paragraphs, std::slice::from_ref(&ids.para_id));
+    }
+}
+
+#[test]
+fn a_comment_that_would_cost_a_paragraph_its_markup_is_refused_as_a_comment() {
+    let plain = "<w:r><w:t>Epsilon plain</w:t></w:r>";
+    let marked = "<w:r><w:rPr><w:noProof/></w:rPr><w:t>Epsilon plain</w:t></w:r>";
+    let source = with_body_xml(|xml| {
+        assert!(xml.contains(plain));
+        xml.replace(plain, marked)
+    });
+    let mut document = Document::open_collaborative(&source, 7).unwrap();
+    let start = "Alpha bold|Epsilon ".len() as u32;
+    let comment = |peer: &EditingDoc| {
+        let range = [StoryRange::new("body", start, start + 5)];
+        peer.add_comment(&range, "Ann", DATE, "Note".into())
+            .unwrap();
+    };
+
+    let peer = raw_peer(&source, 20);
+    comment(&peer);
+    let inside = Position::new("body", start + 2);
+    let ctx = EditCtx::local(REVIEWER, DATE);
+    peer.insert_text(&ctx, inside, "X", FormatPolicy::Inherit)
+        .unwrap();
+    for refused in [
+        peer.check_save(&SessionSaveOptions::default()).map(drop),
+        peer.save_docx().map(drop),
+    ] {
+        assert!(
+            matches!(
+                refused,
+                Err(SessionSaveError::Unsupported(Unsupported::Comments))
+            ),
+            "{refused:?}"
+        );
+    }
+    let update = peer.encode_state_as_update_v1();
+    let refused =
+        assert_unchanged_after(&mut document, |document| document.apply_update_v1(&update));
+    assert_comments_refused(refused, "comment beside typing");
+    assert_eq!(document.save().unwrap(), source);
+
+    let peer = raw_peer(&source, 21);
+    comment(&peer);
+    apply_state(&mut document, &peer);
+    let saved = assert_saved_as_adopted(&document, &source, "comment alone");
+    assert!(document_xml(&saved).contains("<w:noProof/>"));
+}
+
+#[test]
+fn a_comment_change_beside_an_unsupported_edit_is_rejected_whole() {
+    let source = rezip(threaded_parts());
+    let mut document = Document::open_collaborative(&source, 7).unwrap();
+    let ctx = EditCtx::local(REVIEWER, DATE);
+    let reopen = |peer: &EditingDoc| {
+        let patch = BTreeMap::from([("done".to_owned(), false.into())]);
+        peer.update_comment_metadata("7", patch).unwrap();
+    };
+    type Edit<'a> = &'a dyn Fn(&EditingDoc);
+    let cases: [(&str, Edit, Unsupported); 3] = [
+        (
+            "table in the header",
+            &|peer| {
+                let start = Position::new("hf:rIdHeader", 0);
+                peer.insert_table(&ctx, start, 1, 1).unwrap();
+            },
+            Unsupported::Part {
+                part: "word/header1.xml".to_owned(),
+            },
+        ),
+        (
+            "comment in the header",
+            &|peer| {
+                let range = [StoryRange::new("hf:rIdHeader", 0, 6)];
+                peer.add_comment(&range, "Bo", DATE, "Elsewhere".into())
+                    .unwrap();
+            },
+            Unsupported::Comments,
+        ),
+        (
+            "comment moved to the header",
+            &|peer| {
+                let range = [StoryRange::new("hf:rIdHeader", 0, 6)];
+                peer.set_comment_ranges("7", &range).unwrap();
+            },
+            Unsupported::Comments,
+        ),
+    ];
+    for (index, (label, unsupported, expected)) in cases.into_iter().enumerate() {
+        let peer = raw_peer(&source, 20 + index as u64);
+        raw_append(&peer, " covered");
+        reopen(&peer);
+        unsupported(&peer);
+        let update = peer.encode_state_as_update_v1();
+        let refused =
+            assert_unchanged_after(&mut document, |document| document.apply_update_v1(&update));
+        match refused {
+            Err(Error::SessionSave(SessionSaveError::Unsupported(actual))) => {
+                assert_eq!(actual, expected, "{label}");
+            }
+            other => panic!("{label}: {other:?}"),
+        }
+        assert_eq!(document.save().unwrap(), source, "{label}");
+    }
+    let peer = raw_peer(&source, 30);
+    raw_append(&peer, " covered");
+    reopen(&peer);
+    apply_state(&mut document, &peer);
+    let commented = assert_saved_as_adopted(&document, &source, "supported alone");
+
+    let start = Position::new("hf:rIdHeader", 0);
+    peer.insert_text(&ctx, start, "New ", FormatPolicy::Inherit)
+        .unwrap();
+    apply_state(&mut document, &peer);
+    let saved = document.save().unwrap();
+    let mut expected = parts(&commented);
+    edit_part(&mut expected, "word/header1.xml", |xml| {
+        xml.replace(">Header text<", ">New Header text<")
+    });
+    assert_eq!(parts(&saved), expected, "header text beside the comment");
+}
+
+#[test]
+fn a_comment_that_cannot_be_placed_is_refused_at_collaborative_open() {
+    let paragraph = r#"<w:p w14:paraId="1A000006""#;
+    let level = format!(r#"<w:commentRangeStart w:id="7"/>{paragraph}"#);
+    let start = r#"<w:commentRangeStart w:id="7"/>"#;
+    let end = r#"<w:commentRangeEnd w:id="7"/>"#;
+    for (label, part, from, to) in [
+        ("dangling", "word/document.xml", end, ""),
+        ("repeated", "word/document.xml", end, &end.repeat(2)),
+        ("body level", "word/document.xml", paragraph, &level),
+        ("moved out", "word/document.xml", start, ""),
+        (
+            "undefined",
+            "word/comments.xml",
+            r#"w:id="7""#,
+            r#"w:id="8""#,
+        ),
+        (
+            "unlinked",
+            "word/_rels/document.xml.rels",
+            "comments.xml",
+            "other.xml",
+        ),
+    ] {
+        let mut parts = commented_parts();
+        edit_part(&mut parts, part, |xml| {
+            assert!(xml.contains(from), "{label}");
+            xml.replacen(from, to, 1)
+        });
+        let source = rezip(parts);
+        assert!(Document::open(&source).is_ok(), "{label}");
+        assert_comments_refused(Document::open_collaborative(&source, 7), label);
+    }
 }
 
 #[test]

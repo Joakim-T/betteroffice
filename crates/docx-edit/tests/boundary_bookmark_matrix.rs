@@ -34,6 +34,13 @@ fn package(content: &str, next: &str) -> Package {
     )
 }
 
+fn commented() -> String {
+    format!(
+        r#"<w:commentRangeStart w:id="3"/>{START}{}{END}<w:commentRangeEnd w:id="3"/><w:r><w:commentReference w:id="3"/></w:r>"#,
+        run("Sample")
+    )
+}
+
 fn shapes() -> [(&'static str, Package); 16] {
     let single = |content: &str| package(content, &run("After"));
     let whole = |content: &str| single(&format!("{START}{content}{END}"));
@@ -46,10 +53,7 @@ fn shapes() -> [(&'static str, Package); 16] {
         run("1")
     );
     let tracked = format!(r#"{a}<w:ins w:id="11" w:author="Source">{b}</w:ins>{c}"#);
-    let comment = single(&format!(
-        r#"<w:commentRangeStart w:id="3"/>{START}{text}{END}<w:commentRangeEnd w:id="3"/><w:r><w:commentReference w:id="3"/></w:r>"#
-    ))
-    .part(
+    let comment = single(&commented()).part(
         "comments.xml",
         "rIdComments",
         "comments",
@@ -116,6 +120,25 @@ fn document_xml(bytes: &[u8]) -> Result<Vec<u8>, String> {
         .into_iter()
         .find_map(|(path, xml)| (path == "word/document.xml").then_some(xml))
         .ok_or_else(|| "missing-document".to_owned())
+}
+
+fn comments_xml(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    ooxml_opc::unzip_parts(bytes)?
+        .into_iter()
+        .find_map(|(path, xml)| (path == "word/comments.xml").then_some(xml))
+        .ok_or_else(|| "missing-comments".to_owned())
+}
+
+fn check_comment_kept(source: &[u8], saved: &[u8]) -> Result<(), String> {
+    let xml = String::from_utf8(document_xml(saved)?).map_err(|error| error.to_string())?;
+    let paragraph = format!("{}</w:p>", commented());
+    if xml.matches(&paragraph).count() != 1 || xml.matches("<w:comment").count() != 3 {
+        return Err("comment range or reference changed".to_owned());
+    }
+    if comments_xml(saved)? != comments_xml(source)? {
+        return Err("comments.xml changed".to_owned());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,7 +314,7 @@ fn boundary_bookmark_matrix() {
             let bookmarked = REQUIRED_BOOKMARK_SAVES.contains(&case.as_str());
             let required = edit == Edit::None
                 || matches!(shape, "control_plain" | "control_unicode")
-                || (edit == Edit::EnterEnd && shape != "comment")
+                || edit == Edit::EnterEnd
                 || bookmarked;
             let result = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
                 let session = open(&source).map_err(|e| short(&format!("open-failed:{e}")))?;
@@ -325,6 +348,9 @@ fn boundary_bookmark_matrix() {
                     if stored != format!("mark#9:p1:0-p1:{end}") {
                         return Err(format!("unexpected bookmark {stored}"));
                     }
+                }
+                if shape == "comment" && edit == Edit::EnterEnd {
+                    check_comment_kept(&source, &bytes)?;
                 }
                 let reopened =
                     open(&bytes).map_err(|e| short(&format!("open-failed:reopen/{e}")))?;
@@ -361,10 +387,6 @@ fn assert_matrix_refusal(shape: &str, edit: Edit, error: &SessionSaveError) {
     let SessionSaveError::Unsupported(actual) = error else {
         panic!("unexpected save error {error:?}");
     };
-    if shape == "comment" {
-        assert_eq!(*actual, Unsupported::Comments);
-        return;
-    }
     let paragraph = match (shape, edit) {
         (_, Edit::JoinPrevious) => 0,
         ("collapsed_start" | "collapsed_both" | "zero_width_start", Edit::EnterStart) => 1,
@@ -761,16 +783,13 @@ fn native_bookmark_save_rejects_explicit_ids_beside_saved_ids() -> TestResult<()
 }
 
 #[test]
-fn header_edits_precede_bookmark_admission() -> TestResult<()> {
+fn a_header_edit_beside_a_bookmark_patch_is_refused() -> TestResult<()> {
     let doc = EditingDoc::new(7);
     seed_from_docx(&doc, &ooxml_opc::rezip_parts(&header_parts("rId0"))?)?;
     prepend_x(&doc)?;
     let at = doc.paragraph_mark_position("10000002")?;
     doc.insert_text(&EditCtx::local("", ""), at, "Y", FormatPolicy::Inherit)?;
-    assert!(matches!(
-        doc.save_docx(),
-        Err(SessionSaveError::Unsupported(Unsupported::Part { part })) if part == "word/header1.xml"
-    ));
+    assert_first_bookmark_refusal(doc.save_docx().unwrap_err());
     Ok(())
 }
 
@@ -1029,12 +1048,14 @@ fn prepending_a_forbidden_control_character_to_bookmarked_text_is_refused() -> T
 #[test]
 fn saving_plain_text_with_a_forbidden_control_character_is_refused() -> TestResult<()> {
     let session = prepend(package(&run("Beta"), &run("After")), "\u{1}")?;
-    let error = save(&session).expect_err("expected invalid XML text to be refused");
-    assert!(
-        matches!(&error, SessionSaveError::Write(message)
-            if message.contains("invalid inserted XML scalar")),
-        "{error:?}"
-    );
+    let checked = session.check_save(&SessionSaveOptions::default());
+    for error in [save(&session).map(|_| ()), checked.map(|_| ())] {
+        assert!(
+            matches!(&error, Err(SessionSaveError::InvalidXml { part, .. })
+                if part == "word/document.xml"),
+            "{error:?}"
+        );
+    }
     Ok(())
 }
 

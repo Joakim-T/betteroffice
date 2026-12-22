@@ -20,13 +20,27 @@ use crate::xml::{
 use super::context::SerializerContext;
 use super::parts::{
     CommentParaInfo, serialize_comments_extended_part, serialize_comments_extensible_part,
-    serialize_comments_ids_part, serialize_comments_projection,
+    serialize_comments_ids_part, serialize_comments_projection, strip_milliseconds,
 };
 use super::xml_writer::{escape_xml, js_number};
 
 pub(super) struct SplicedComments {
     pub(super) xml: String,
-    pub(super) companions: Option<Vec<(String, String)>>,
+    pub(super) companions: CommentCompanions,
+    /// Whether a source comment without a paragraph ID was given one, with no row or durable ID
+    /// for it in the companions.
+    pub(super) identified: bool,
+}
+
+/// How to write the parts beside a spliced comments part.
+#[derive(Debug, PartialEq)]
+pub(super) enum CommentCompanions {
+    /// No comment was edited, so none has to be written.
+    Unedited,
+    /// These parts, each its source with only the rows of edited comments changed.
+    Spliced(Vec<(String, String)>),
+    /// Whole, as a source one is not safe to splice.
+    Whole,
 }
 
 pub(super) fn removed_comment_ids(
@@ -46,6 +60,39 @@ pub(super) fn removed_comment_ids(
         .collect())
 }
 
+/// Whether `comments` hold the values, IDs and text of the comments `parts` define, in order.
+pub(super) fn holds_source_comments(
+    parts: &[(String, Vec<u8>)],
+    seed: &str,
+    comments: &[Comment],
+) -> Result<bool, ParseError> {
+    let original = source_comments(parts, seed)?;
+    if original.len() != comments.len() {
+        return Ok(false);
+    }
+    for (source, written) in original.iter().zip(comments) {
+        if js_number(source.id) != js_number(written.id)
+            || source.author != written.author
+            || source.initials != written.initials
+            || source.para_id != written.para_id
+            || source.durable_id != written.durable_id
+            || saved_date(source) != saved_date(written)
+            || source_metadata_changed(source, written)
+            || source.content.len() != written.content.len()
+        {
+            return Ok(false);
+        }
+        for (source, written) in source.content.iter().zip(&written.content) {
+            if model_paragraph_text_parts(source)? != model_paragraph_text_parts(written)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The source comments part and its companions with only the edited comments and their rows
+/// changed.
 pub(super) fn splice_comments(
     source: &[u8],
     parts: &[(String, Vec<u8>)],
@@ -102,7 +149,7 @@ pub(super) fn splice_comments(
         || kept.iter().zip(&kept_original).any(|(comment, source)| {
             comment.done != source.done || comment.parent_id != source.parent_id
         });
-    let mut parent_ids: HashSet<_> = added
+    let parent_ids: HashSet<_> = added
         .iter()
         .chain(
             kept.iter()
@@ -112,68 +159,123 @@ pub(super) fn splice_comments(
         )
         .filter_map(|comment| comment.parent_id.map(js_number))
         .collect();
-    if !thread_changed {
-        parent_ids.extend(
-            kept.iter()
-                .filter_map(|comment| comment.parent_id.map(js_number)),
-        );
-    }
     let fragments: HashMap<_, _> = spans
         .iter()
         .map(|(id, span)| (id.as_str(), &source[span.clone()]))
         .collect();
-    let mut text_patches: HashMap<String, Vec<(Range<usize>, String)>> = HashMap::new();
+    let written: HashMap<_, _> = comment_spans(serialized)?.0.into_iter().collect();
+    let rows_spliced = thread_changed || !added.is_empty();
+    let mut comment_patches: HashMap<String, Vec<(Range<usize>, String)>> = HashMap::new();
+    let mut replaced_bodies = HashSet::new();
+    // The kept comments given the paragraph ID their source lacks.
+    let mut identified = HashSet::new();
     for (comment, original) in kept.iter().zip(&kept_original) {
         let id = js_number(comment.id);
         let fragment = fragments
             .get(id.as_str())
             .ok_or_else(|| error_xml("missing source comment"))?;
-        if let Some(patch) = comment_text_patch(original, comment, fragment)? {
-            text_patches.insert(id.clone(), patch);
-        }
-        let same_para_id = match (&original.para_id, &comment.para_id) {
-            (Some(source), Some(written)) => source.eq_ignore_ascii_case(written),
-            (None, None) => true,
-            _ => false,
-        };
-        if (!thread_changed && original.para_id.is_none() && parent_ids.contains(&id))
-            || !same_para_id
-            || !can_replay(
+        let text_patch = comment_text_patch(original, comment, fragment)?;
+        let text_only = text_patch.is_some();
+        let mut patch = text_patch.unwrap_or_default();
+        // What is patched apart is compared as the source's below.
+        let mut replayed = comment.clone();
+        patch.extend(start_tag_patch(original, comment, fragment)?);
+        replayed.author.clone_from(&original.author);
+        replayed.initials.clone_from(&original.initials);
+        replayed.date.clone_from(&original.date);
+        if !text_only && !same_body(original, comment)? {
+            let span = written
+                .get(&id)
+                .ok_or_else(|| error_xml("missing written comment"))?;
+            patch.extend(body_patch(
                 original,
                 comment,
                 fragment,
-                thread_changed,
-                text_patches.contains_key(&id),
-            )?
-        {
+                &serialized[span.clone()],
+                (serialized, source),
+            )?);
+            replayed.content.clone_from(&original.content);
+            replayed.block_content.clone_from(&original.block_content);
+            replaced_bodies.insert(id.clone());
+        }
+        if !patch.is_empty() {
+            comment_patches.insert(id.clone(), patch);
+        }
+        let same_para_id = match (&original.para_id, &comment.para_id) {
+            (Some(source), Some(written)) => source.eq_ignore_ascii_case(written),
+            (None, Some(written)) => {
+                identified.insert(id.clone());
+                parse_paragraph_id(written).is_some()
+            }
+            (None, None) => true,
+            (Some(_), None) => false,
+        };
+        if !same_para_id || !can_replay(original, &replayed, fragment, rows_spliced, text_only)? {
             return Err(error_xml("comment changed"));
         }
         if original.para_id.is_some()
             && (source_metadata_changed(original, comment) || parent_ids.contains(&id))
+            && !ends_with_para_id(fragment)?
         {
-            let fragment_tags = tags(fragment).ok_or_else(|| error_xml("invalid comment"))?;
-            if direct_paragraphs(&fragment_tags)
-                .last()
-                .and_then(|paragraph| attribute(paragraph, "w14:paraId"))
-                .is_none()
-            {
-                return Err(error_xml("missing final comment paragraph id"));
+            return Err(error_xml("missing final comment paragraph id"));
+        }
+    }
+    if !identified.is_empty() {
+        let mut used: HashSet<u32> = tags(source)
+            .ok_or_else(|| error_xml("invalid comments"))?
+            .iter()
+            .flat_map(|tag| &tag.attributes)
+            .filter(|(name, _)| name.ends_with(":paraId"))
+            .filter_map(|(_, range)| parse_paragraph_id(&unescaped(source, range.clone())?))
+            .collect();
+        let new = kept
+            .iter()
+            .filter(|comment| identified.contains(&js_number(comment.id)))
+            .chain(added)
+            .filter_map(|comment| parse_paragraph_id(comment.para_id.as_deref()?));
+        for id in new {
+            if !used.insert(id) {
+                return Err(error_xml("a new paragraph id is in use"));
             }
         }
     }
+    let unedited = !rows_spliced && comment_patches.is_empty() && identified.is_empty();
+    // Companions written whole name each parent by its paragraph ID.
+    let parents_have_ids = || -> Result<(), ParseError> {
+        let parents: HashSet<_> = kept
+            .iter()
+            .filter_map(|comment| comment.parent_id.map(js_number))
+            .collect();
+        for original in &kept_original {
+            let id = js_number(original.id);
+            if parents.contains(&id)
+                && (original.para_id.is_none() || !ends_with_para_id(fragments[id.as_str()])?)
+            {
+                return Err(error_xml("missing parent paragraph id"));
+            }
+        }
+        Ok(())
+    };
+    if unedited {
+        parents_have_ids()?;
+    }
+    // Threads and new paragraph IDs are written apart; as the source's here, they leave the order
+    // of the records and the IDs drawn for them alone.
+    let compared: Vec<_> = kept
+        .iter()
+        .zip(&kept_original)
+        .map(|(comment, original)| {
+            let mut compared = comment.clone();
+            compared.parent_id = original.parent_id;
+            compared.done = original.done;
+            compared.para_id.clone_from(&original.para_id);
+            compared
+        })
+        .collect();
     let (source_xml, source_infos) =
         serialize_comments_projection(&kept_original, &mut source_context.clone())?;
-    let (kept_xml, kept_infos) = serialize_comments_projection(kept, &mut source_context)?;
-    let infos_changed = if thread_changed {
-        source_infos.iter().zip(&kept_infos).any(|(source, kept)| {
-            source.comment_id != kept.comment_id
-                || source.last_para_id != kept.last_para_id
-                || source.durable_id != kept.durable_id
-        })
-    } else {
-        source_infos != kept_infos
-    };
-    if infos_changed {
+    let (kept_xml, kept_infos) = serialize_comments_projection(&compared, &mut source_context)?;
+    if source_infos != kept_infos {
         return Err(error_xml("comment serialization changed"));
     }
     if source_xml != kept_xml {
@@ -187,7 +289,7 @@ pub(super) fn splice_comments(
                 }
                 _ => true,
             };
-            if differs && !text_patches.contains_key(&id) {
+            if differs && !comment_patches.contains_key(&id) {
                 return Err(error_xml("comment serialization changed"));
             }
         }
@@ -197,12 +299,14 @@ pub(super) fn splice_comments(
         .map(|comment| (js_number(comment.id), comment.para_id.as_ref()))
         .collect();
     let added_ids: HashSet<_> = added.iter().map(|comment| js_number(comment.id)).collect();
+    let gains_id = !identified.is_empty();
     let needed_ids: HashSet<_> = kept
         .iter()
         .zip(&kept_original)
         .filter(|(comment, source)| source_metadata_changed(source, comment))
         .map(|(comment, _)| js_number(comment.id))
         .chain(parent_ids)
+        .chain(identified)
         .collect();
     infos.retain_mut(|info| {
         let id = js_number(info.comment_id);
@@ -213,8 +317,8 @@ pub(super) fn splice_comments(
             added_ids.contains(&id) || needed_ids.contains(&id)
         }
     });
-    if infos.is_empty()
-        && removed.is_empty()
+    if unedited
+        && infos.is_empty()
         && [
             "word/commentsExtended.xml",
             "word/commentsIds.xml",
@@ -225,21 +329,27 @@ pub(super) fn splice_comments(
     {
         return Err(error_xml("empty comment companions"));
     }
+    let source_tags = tags(source).ok_or_else(|| error_xml("invalid comments"))?;
+    let bound_w14 =
+        |xml: &str, tag: &Tag| attribute(tag, "xmlns:w14").and_then(|range| unescaped(xml, range));
     let mut patches = Vec::new();
     for (id, span) in &spans {
         if !model_ids.contains(id) {
             patches.push((span.clone(), String::new()));
             continue;
         }
-        if let Some(text_patch) = text_patches.get(id) {
-            for (range, replacement) in text_patch {
+        if let Some(patch) = comment_patches.get(id) {
+            for (range, replacement) in patch {
                 patches.push((
                     span.start + range.start..span.start + range.end,
                     replacement.clone(),
                 ));
             }
         }
-        if original_para_ids.get(id).is_some_and(|id| id.is_none()) && needed_ids.contains(id) {
+        if original_para_ids.get(id).is_some_and(|id| id.is_none())
+            && needed_ids.contains(id)
+            && !replaced_bodies.contains(id)
+        {
             let fragment = &source[span.clone()];
             let fragment_tags = tags(fragment).ok_or_else(|| error_xml("invalid parent"))?;
             let paragraph = direct_paragraphs(&fragment_tags)
@@ -258,7 +368,17 @@ pub(super) fn splice_comments(
                 .ok_or_else(|| error_xml("missing parent info"))?;
             let opening = &fragment[paragraph.range.clone()];
             let mut patched = set_attribute(opening, "w14:paraId", Some(&info.last_para_id))?;
-            patched = with_namespaces(&patched, serialized, source)?;
+            // The tag is the source's, so its other prefixes are bound there.
+            let bound =
+                bound_w14(fragment, paragraph).or_else(|| bound_w14(source, source_tags.first()?));
+            match bound.as_deref() {
+                Some(crate::xml::namespaces::W14) => {}
+                Some(_) => return Err(error_xml("w14 names another namespace")),
+                None => {
+                    let namespace = Some(crate::xml::namespaces::W14);
+                    patched = set_attribute(&patched, "xmlns:w14", namespace)?;
+                }
+            }
             patches.push((
                 span.start + paragraph.range.start..span.start + paragraph.range.end,
                 patched,
@@ -266,34 +386,294 @@ pub(super) fn splice_comments(
         }
     }
     if !added.is_empty() {
-        let close = close.ok_or_else(|| error_xml("self-closing comments root"))?;
-        let written: HashMap<_, _> = comment_spans(serialized)?.0.into_iter().collect();
         let mut appended = String::new();
         for comment in added {
             let span = written
                 .get(&js_number(comment.id))
                 .ok_or_else(|| error_xml("missing written comment"))?;
-            appended.push_str(&serialized[span.clone()]);
+            appended.push_str(&with_namespaces(
+                &serialized[span.clone()],
+                serialized,
+                source,
+            )?);
         }
-        patches.push((close..close, appended));
+        patches.push(append_patch(source, close, appended)?);
     }
     let spliced = apply_patches(source, patches);
     if !crate::xml::reads_as_written(spliced.as_bytes()) {
         return Err(error_xml("added comments require whole-part writing"));
     }
-    let companions = if thread_changed || (!text_patches.is_empty() && !added.is_empty()) {
-        Some(splice_companions(
-            parts, &original, comments, infos, &added_ids,
-        )?)
-    } else if !text_patches.is_empty() {
-        Some(Vec::new())
+    let redated = kept
+        .iter()
+        .zip(&kept_original)
+        .any(|(comment, source)| saved_date(comment) != saved_date(source));
+    let companions = if rows_spliced || redated {
+        match splice_companions(parts, &original, comments, infos, &added_ids) {
+            Ok(rows) => CommentCompanions::Spliced(rows),
+            Err(_) if !thread_changed => {
+                parents_have_ids()?;
+                CommentCompanions::Whole
+            }
+            Err(error) => return Err(error),
+        }
+    } else if unedited {
+        CommentCompanions::Unedited
     } else {
-        None
+        CommentCompanions::Spliced(Vec::new())
     };
     Ok(SplicedComments {
         xml: spliced,
         companions,
+        identified: gains_id,
     })
+}
+
+/// Whether the last paragraph directly in the comment `fragment` has an ID.
+fn ends_with_para_id(fragment: &str) -> Result<bool, ParseError> {
+    let parsed = tags(fragment).ok_or_else(|| error_xml("invalid comment"))?;
+    Ok(direct_paragraphs(&parsed)
+        .last()
+        .is_some_and(|paragraph| attribute(paragraph, "w14:paraId").is_some()))
+}
+
+/// `appended` put before the root's end tag, which a self-closing root gains.
+fn append_patch(
+    source: &str,
+    close: Option<usize>,
+    appended: String,
+) -> Result<(Range<usize>, String), ParseError> {
+    if let Some(close) = close {
+        return Ok((close..close, appended));
+    }
+    let parsed = tags(source).ok_or_else(|| error_xml("invalid root"))?;
+    let root = parsed
+        .first()
+        .filter(|root| root.empty)
+        .ok_or_else(|| error_xml("self-closing root"))?;
+    Ok((
+        root.range.end - 2..root.range.end,
+        format!(">{appended}</{}>", root.name),
+    ))
+}
+
+/// The `w:date` a comment is written with; an empty date is none.
+fn saved_date(comment: &Comment) -> Option<String> {
+    let mut date = comment.date.clone().filter(|date| !date.is_empty())?;
+    strip_milliseconds(&mut date);
+    Some(date)
+}
+
+/// The start tag of `fragment` with the author, initials and date `written` changed.
+fn start_tag_patch(
+    source: &Comment,
+    written: &Comment,
+    fragment: &str,
+) -> Result<Option<(Range<usize>, String)>, ParseError> {
+    let parsed = tags(fragment).ok_or_else(|| error_xml("invalid comment"))?;
+    let root = parsed
+        .first()
+        .ok_or_else(|| error_xml("missing comment element"))?;
+    let opening = &fragment[root.range.clone()];
+    let mut patched = opening.to_owned();
+    if source.author != written.author {
+        patched = set_attribute(&patched, "w:author", Some(&escape_xml(&written.author)))?;
+    }
+    if source.initials != written.initials {
+        let initials = written.initials.as_deref().map(escape_xml);
+        patched = set_attribute(&patched, "w:initials", initials.as_deref())?;
+    }
+    let date = saved_date(written);
+    if saved_date(source) != date {
+        let date = date.as_deref().map(escape_xml);
+        patched = set_attribute(&patched, "w:date", date.as_deref())?;
+    }
+    Ok((patched != opening).then(|| (root.range.clone(), patched)))
+}
+
+/// The markup new comment text may replace: what the comment writer writes, the properties
+/// [`body_patch`] keeps, and proofing.
+const PLAIN_BODY: [&str; 16] = [
+    "w:p",
+    "w:pPr",
+    "w:pStyle",
+    "w:r",
+    "w:rPr",
+    "w:rStyle",
+    "w:t",
+    "w:b",
+    "w:bCs",
+    "w:i",
+    "w:iCs",
+    "w:br",
+    "w:lang",
+    "w:noProof",
+    "w:proofErr",
+    "w:annotationRef",
+];
+
+/// The paragraphs of `fragment` between the first and last that `comment` changes, replaced by
+/// those of `written`, the same comment in `serialized`; every other byte is kept. A replacement
+/// takes the properties of the paragraph it stands for. Fails where that is ambiguous, where the
+/// replaced markup is not [`PLAIN_BODY`], and where the comment would lose the paragraph ID its
+/// companions know it by.
+fn body_patch(
+    original: &Comment,
+    comment: &Comment,
+    fragment: &str,
+    written: &str,
+    (serialized, source): (&str, &str),
+) -> Result<Vec<(Range<usize>, String)>, ParseError> {
+    let blocks = |comment: &Comment| {
+        projection(
+            &comment
+                .block_content
+                .iter()
+                .filter(|block| !matches!(block, BlockContent::Paragraph(_)))
+                .collect::<Vec<_>>(),
+        )
+    };
+    if blocks(original)? != blocks(comment)? {
+        return Err(error_xml("a replaced body changes more than paragraphs"));
+    }
+    let source_tags = tags(fragment).ok_or_else(|| error_xml("invalid comment"))?;
+    let written_tags = tags(written).ok_or_else(|| error_xml("invalid written comment"))?;
+    let source_spans = direct_paragraph_spans(&source_tags);
+    let written_spans = direct_paragraph_spans(&written_tags);
+    if source_spans.is_empty()
+        || source_spans.len() != original.content.len()
+        || written_spans.len() != comment.content.len().max(1)
+    {
+        return Err(error_xml("comment paragraphs differ from the model"));
+    }
+    let before: Vec<_> = original
+        .content
+        .iter()
+        .map(projection)
+        .collect::<Result<_, _>>()?;
+    let after: Vec<_> = comment
+        .content
+        .iter()
+        .map(projection)
+        .collect::<Result<_, _>>()?;
+    let head = before
+        .iter()
+        .zip(&after)
+        .take_while(|(before, after)| before == after)
+        .count();
+    let tail = before[head..]
+        .iter()
+        .rev()
+        .zip(after[head..].iter().rev())
+        .take_while(|(before, after)| before == after)
+        .count();
+    let replaced = &source_spans[head..source_spans.len() - tail];
+    let replacements = &written_spans[head..written_spans.len() - tail];
+    if replaced.is_empty() && replacements.is_empty() {
+        return Err(error_xml("a replaced body changes no paragraph"));
+    }
+    let range = match (replaced.first(), replaced.last()) {
+        (Some(first), Some(last)) => first.start..last.end,
+        _ => {
+            let at = head
+                .checked_sub(1)
+                .map_or(source_spans[0].start, |last| source_spans[last].end);
+            at..at
+        }
+    };
+    let within = |tag: &&Tag| range.start <= tag.range.start && tag.range.end <= range.end;
+    if source_tags
+        .iter()
+        .filter(within)
+        .any(|tag| !PLAIN_BODY.contains(&tag.name))
+    {
+        return Err(error_xml("a replaced body holds more than plain text"));
+    }
+    let properties: Vec<&str> = replaced
+        .iter()
+        .map(|span| {
+            let at = source_tags.partition_point(|tag| tag.range.start <= span.start);
+            source_tags
+                .get(at)
+                .filter(|tag| tag.name == "w:pPr" && !tag.end && !tag.empty)
+                .and_then(|open| {
+                    let close = source_tags[at..]
+                        .iter()
+                        .find(|tag| tag.name == "w:pPr" && tag.end)?;
+                    fragment.get(open.range.start..close.range.end)
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let positional = replacements.len() <= 1 || properties.len() == replacements.len();
+    if !positional && properties.windows(2).any(|pair| pair[0] != pair[1]) {
+        return Err(error_xml("replaced paragraphs have different properties"));
+    }
+    let mut replacement = String::new();
+    for (index, span) in replacements.iter().enumerate() {
+        let opening = written_tags
+            .iter()
+            .find(|tag| tag.range.start == span.start)
+            .ok_or_else(|| error_xml("missing written paragraph"))?;
+        replacement.push_str(&with_namespaces(
+            &written[opening.range.clone()],
+            serialized,
+            source,
+        )?);
+        replacement.push_str(
+            properties
+                .get(index)
+                .or(properties.first())
+                .copied()
+                .unwrap_or_default(),
+        );
+        replacement.push_str(&written[opening.range.end..span.end]);
+    }
+    let mut patches = vec![(range, replacement)];
+    if let Some(id) = &original.para_id {
+        let para_id = |xml: &str, tags: &[Tag], span: &Range<usize>| {
+            tags.iter()
+                .find(|tag| tag.range.start == span.start)
+                .and_then(|tag| attribute(tag, "w14:paraId"))
+                .and_then(|range| unescaped(xml, range))
+        };
+        let keyed =
+            |found: Option<String>| found.is_some_and(|found| found.eq_ignore_ascii_case(id));
+        let last = written_spans
+            .last()
+            .and_then(|span| para_id(written, &written_tags, span));
+        if !keyed(last) {
+            return Err(error_xml(
+                "a replaced body changes the comment's paragraph id",
+            ));
+        }
+        if tail > 0 || replacements.is_empty() {
+            let kept = if tail > 0 {
+                source_spans.last()
+            } else {
+                source_spans[..head].last()
+            };
+            if !keyed(kept.and_then(|span| para_id(fragment, &source_tags, span))) {
+                return Err(error_xml(
+                    "a replaced body drops the comment's paragraph id",
+                ));
+            }
+        } else {
+            // The ID stays with the last paragraph, so one that no longer is last gives it up.
+            for span in &source_spans[..head] {
+                if keyed(para_id(fragment, &source_tags, span)) {
+                    let opening = source_tags
+                        .iter()
+                        .find(|tag| tag.range.start == span.start)
+                        .ok_or_else(|| error_xml("missing source paragraph"))?;
+                    patches.push((
+                        opening.range.clone(),
+                        set_attribute(&fragment[opening.range.clone()], "w14:paraId", None)?,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(patches)
 }
 
 fn direct_paragraphs<'a, 'b>(tags: &'a [Tag<'b>]) -> impl Iterator<Item = &'a Tag<'b>> {
@@ -416,6 +796,22 @@ fn splice_companions(
         })
         .map(|comment| js_number(comment.id))
         .collect();
+    let redated: Vec<_> = comments
+        .iter()
+        .filter(|comment| {
+            source_by_id
+                .get(&js_number(comment.id))
+                .is_some_and(|source| saved_date(source) != saved_date(comment))
+        })
+        .collect();
+    let parents: HashSet<_> = infos
+        .iter()
+        .filter(|info| {
+            let id = js_number(info.comment_id);
+            added_ids.contains(&id) || changed.contains(&id)
+        })
+        .filter_map(|info| info.parent_id.map(js_number))
+        .collect();
     let added_infos: Vec<_> = infos
         .iter()
         .filter(|info| added_ids.contains(&js_number(info.comment_id)))
@@ -451,10 +847,12 @@ fn splice_companions(
             }
             continue;
         };
-        if removed.is_empty()
-            && added_ids.is_empty()
-            && (row_name != "commentEx" || changed.is_empty())
-        {
+        let untouched = match row_name {
+            "commentEx" => changed.is_empty(),
+            "commentExtensible" => redated.is_empty(),
+            _ => true,
+        };
+        if removed.is_empty() && added_ids.is_empty() && untouched {
             continue;
         }
         if !crate::xml::reads_as_written(source) {
@@ -505,6 +903,29 @@ fn splice_companions(
                 patches.push(((*span).clone(), String::new()));
             }
         }
+        if row_name == "commentExtensible" {
+            for comment in &redated {
+                let Some(span) = comment
+                    .durable_id
+                    .as_ref()
+                    .and_then(|id| by_id.get(&id.to_ascii_uppercase()))
+                else {
+                    continue;
+                };
+                let row = &source[(*span).clone()];
+                let parsed = tags(row).ok_or_else(|| error_xml("invalid extensible row"))?;
+                let Some(name) = ["w16cex:dateUtc", "dateUtc"].into_iter().find(|name| {
+                    parsed
+                        .first()
+                        .is_some_and(|tag| attribute(tag, name).is_some())
+                }) else {
+                    continue;
+                };
+                let date = saved_date(comment)
+                    .map(|date| escape_xml(&super::parts::comment_date_utc(&date)));
+                patches.push(((*span).clone(), set_attribute(row, name, date.as_deref())?));
+            }
+        }
         let mut appended = String::new();
         for span in written_rows {
             let id = row_id(&serialized, &span)?;
@@ -521,7 +942,11 @@ fn splice_companions(
             let comment_id = js_number(info.comment_id);
             let added = added_ids.contains(&comment_id);
             let metadata_changed = row_name == "commentEx" && changed.contains(&comment_id);
-            if !added && !metadata_changed {
+            // A reply names its parent by the parent's own row.
+            let unlisted_parent = row_name == "commentEx"
+                && parents.contains(&comment_id)
+                && !by_id.contains_key(&id);
+            if !added && !metadata_changed && !unlisted_parent {
                 continue;
             }
             if let Some(source_span) = by_id.get(&id) {
@@ -563,8 +988,7 @@ fn splice_companions(
             }
         }
         if !appended.is_empty() {
-            let close = close.ok_or_else(|| error_xml("self-closing companion root"))?;
-            patches.push((close..close, appended));
+            patches.push(append_patch(source, close, appended)?);
         }
         result.push((path.to_owned(), apply_patches(source, patches)));
     }
@@ -614,7 +1038,7 @@ fn can_replay(
     source: &Comment,
     written: &Comment,
     fragment: &str,
-    thread_changed: bool,
+    rows_spliced: bool,
     text_only: bool,
 ) -> Result<bool, ParseError> {
     if source
@@ -638,7 +1062,9 @@ fn can_replay(
     let root = document
         .root()
         .ok_or_else(|| error_xml("missing comment element"))?;
-    if root.attributes.get("w:author") != Some(&written.author)
+    // An absent author reads as the default the source comment holds.
+    let author = root.attributes.get("w:author").unwrap_or(&source.author);
+    if *author != written.author
         || root.attributes.get("w:date") != written.date.as_ref()
         || root.attributes.get("w:initials") != written.initials.as_ref()
     {
@@ -660,7 +1086,7 @@ fn can_replay(
     let Some(model_ids) = comment_paragraph_ids(written) else {
         return Ok(false);
     };
-    if !thread_changed
+    if !rows_spliced
         && source_ids.iter().any(Option::is_some)
         && source_ids.iter().any(Option::is_none)
     {
@@ -683,7 +1109,7 @@ fn can_replay(
     if source_values.is_none() || source_values != model_values {
         return Ok(false);
     }
-    let last_para_id = if thread_changed {
+    let last_para_id = if rows_spliced {
         direct_paragraphs(&fragment_tags)
             .filter_map(|tag| {
                 attribute(tag, "w14:paraId").and_then(|range| unescaped(fragment, range))
@@ -774,9 +1200,15 @@ fn unchanged(source: &Comment, written: &Comment) -> Result<bool, ParseError> {
         && source.initials == written.initials
         && source.date == written.date
         && source.author_id == written.author_id
-        && projection(&source.content)? == projection(&written.content)?
-        && (written.block_content.is_empty()
-            || projection(&source.block_content)? == projection(&written.block_content)?))
+        && same_body(source, written)?)
+}
+
+fn same_body(source: &Comment, written: &Comment) -> Result<bool, ParseError> {
+    Ok(
+        projection(&source.content)? == projection(&written.content)?
+            && (written.block_content.is_empty()
+                || projection(&source.block_content)? == projection(&written.block_content)?),
+    )
 }
 
 fn blanked(value: &impl Serialize) -> Result<Value, ParseError> {
@@ -1190,6 +1622,13 @@ mod tests {
 
     const FRAGMENT: &str = "<w:comment w:id=\"0\" w:author=\"Reviewer\" w:date=\"2026-01-05T09:00:00Z\" w:initials=\"R\"><w:p w14:paraId=\"1A2B3C4D\" w14:textId=\"77777777\" w:rsidR=\"00AB\" w:rsidRDefault=\"00CD\"><w:pPr><w:pStyle w:val=\"CommentText\"/></w:pPr><w:r><w:rPr><w:rStyle w:val=\"CommentReference\"/></w:rPr><w:annotationRef/></w:r><w:r><w:t>First identity proofed here. </w:t></w:r><w:proofErr w:type=\"spellStart\"/><w:r><w:rPr><w:b/></w:rPr><w:t>Second identity </w:t></w:r><w:r><w:rPr><w:color w:val=\"0066AA\"/></w:rPr><w:t>proofed there.</w:t></w:r><w:proofErr w:type=\"spellEnd\"/></w:p></w:comment>";
 
+    fn rows(companions: CommentCompanions) -> Vec<(String, String)> {
+        let CommentCompanions::Spliced(rows) = companions else {
+            panic!("{companions:?}");
+        };
+        rows
+    }
+
     #[test]
     fn source_guard_requires_preserve_for_edge_spaces_in_any_comment() {
         let guarded = "<w:comment w:id=\"1\"><w:p><w:fldSimple w:instr=\" PAGE \"><w:r><w:t>7</w:t></w:r></w:fldSimple><w:hyperlink w:anchor=\"target\"><w:r><w:t>link</w:t></w:r></w:hyperlink></w:p></w:comment>";
@@ -1462,7 +1901,9 @@ mod tests {
     }
 
     #[test]
-    fn top_level_additions_without_text_patches_keep_default_companion_writing() {
+    fn top_level_additions_keep_source_companion_rows() {
+        const UNSAFE_ROW: &str =
+            "<w15:commentEx w15:paraId=\"1A2B3C4D\" w15:done=\"0\" extra=\"keep\"/>";
         let source_comment = "<w:comment w:id=\"0\" w:author=\"Reviewer\"><w:p w14:paraId=\"1A2B3C4D\"><w:r><w:t>old</w:t></w:r></w:p></w:comment>";
         let source = format!(
             "<w:comments xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\">{source_comment}</w:comments>"
@@ -1470,7 +1911,10 @@ mod tests {
         for entry in [
             None,
             Some("<w15:commentEx w15:done='0' w15:paraId='1A2B3C4D'/>"),
-            Some("<w15:commentEx w15:paraId=\"1A2B3C4D\" w15:done=\"0\" extra=\"keep\"/>"),
+            Some(
+                "<w15:commentEx xmlns:x=\"urn:x\" w15:paraId=\"1A2B3C4D\" w15:done=\"0\" x:extra=\"keep\"/>",
+            ),
+            Some(UNSAFE_ROW),
         ] {
             let mut parts = vec![("word/comments.xml".to_owned(), source.as_bytes().to_vec())];
             if let Some(entry) = entry {
@@ -1511,10 +1955,72 @@ mod tests {
             )
             .unwrap();
             assert!(spliced.xml.contains(source_comment));
-            assert!(spliced.companions.is_none());
             assert_eq!(infos.len(), 2);
             assert_eq!(infos[1].done, Some(true));
+            if entry == Some(UNSAFE_ROW) {
+                assert_eq!(spliced.companions, CommentCompanions::Whole);
+                continue;
+            }
+            let companions: HashMap<_, _> = rows(spliced.companions).into_iter().collect();
+            let extended = &companions["word/commentsExtended.xml"];
+            assert!(
+                entry.is_none_or(|entry| extended.contains(entry)),
+                "{extended}"
+            );
+            assert!(extended.contains("w15:paraId=\"1A2B3C4D\"") || entry.is_some());
+            assert!(
+                extended.contains("w15:paraId=\"1A2B3C4E\" w15:done=\"1\""),
+                "{extended}"
+            );
+            let ids = &companions["word/commentsIds.xml"];
+            assert!(
+                !ids.contains("1A2B3C4D") && ids.contains("1A2B3C4E"),
+                "{ids}"
+            );
         }
+    }
+
+    #[test]
+    fn an_absent_author_is_kept_until_it_is_cleared() {
+        let source_comment = "<w:comment w:id=\"0\"><w:p w14:paraId=\"1A2B3C4D\"><w:r><w:t>old</w:t></w:r></w:p></w:comment>";
+        let source = format!(
+            "<w:comments xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\">{source_comment}</w:comments>"
+        );
+        let parts = vec![("word/comments.xml".to_owned(), source.as_bytes().to_vec())];
+        let seed = "0".repeat(64);
+        let original = source_comments(&parts, &seed).unwrap();
+        assert_eq!(original[0].author, "Unknown");
+        let splice = |author: &str| {
+            let mut comments = original.clone();
+            comments[0].author = author.to_owned();
+            let mut added = original[0].clone();
+            added.id = 1.0;
+            added.para_id = Some("1A2B3C4E".to_owned());
+            added.content[0].para_id = added.para_id.clone();
+            added.block_content.clear();
+            comments.push(added);
+            let context = SerializerContext::new(&super::super::s10::SerializerDeterminism {
+                seed: seed.clone(),
+                now: "2026-01-05T09:00:00.000Z".to_owned(),
+            })
+            .unwrap();
+            let (serialized, mut infos) =
+                serialize_comments_projection(&comments, &mut context.clone()).unwrap();
+            splice_comments(
+                source.as_bytes(),
+                &parts,
+                &seed,
+                &comments,
+                &serialized,
+                &mut infos,
+                context,
+            )
+        };
+        assert!(splice("Unknown").unwrap().xml.contains(source_comment));
+        assert!(splice("").unwrap().xml.contains(&source_comment.replace(
+            "<w:comment w:id=\"0\">",
+            "<w:comment w:id=\"0\" w:author=\"\">"
+        )));
     }
 
     #[test]
@@ -1563,7 +2069,7 @@ mod tests {
         )
         .unwrap();
         parts[0].1 = spliced.xml.into_bytes();
-        for (path, xml) in spliced.companions.unwrap() {
+        for (path, xml) in rows(spliced.companions) {
             if let Some((_, bytes)) = parts.iter_mut().find(|(name, _)| name == &path) {
                 *bytes = xml.into_bytes();
             } else {

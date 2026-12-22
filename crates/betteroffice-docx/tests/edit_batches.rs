@@ -237,21 +237,40 @@ fn validating_changes_nothing() {
 }
 
 #[test]
-fn edit_batches_refuse_live_bookmarks_before_adoption() {
+fn edit_batches_keep_a_bookmark_around_plain_text_or_refuse_before_adoption() {
     let start = r#"<w:bookmarkStart w:id="9" w:name="mark"/>"#;
     let end = r#"<w:bookmarkEnd w:id="9"/>"#;
     let run = r#"<w:r w:rsidR="00001234"><w:t>Beta</w:t></w:r>"#;
     for content in [format!("{start}{run}{end}"), format!("{start}{end}{run}")] {
         let source = package_with(&format!(r#"<w:p w14:paraId="1A000070">{content}</w:p>"#));
-        let mut document = Document::open(&source).unwrap();
-        let version = document.version();
         let mut prepend = insert_text("1A000070", "X");
         prepend["at"] = json!("start");
         let delete = json!({
             "op": "deleteText",
             "target": {"kind": "paragraph", "story": "body", "paraId": "1A000070"}
         });
-        for step in [prepend, delete] {
+        for (step, text) in [(&prepend, "XBeta"), (&delete, "")] {
+            let mut document = Document::open(&source).unwrap();
+            let batch = request(&document, json!([step]));
+            assert!(document.validate_edits(&batch).unwrap().is_ok());
+            assert!(document.apply_edits(&batch).unwrap().unwrap().applied);
+            let saved = document.save().unwrap();
+            assert_eq!(
+                document_xml(&saved),
+                document_xml(&source).replace(">Beta<", &format!(">{text}<"))
+            );
+            let reopened = Document::open(&saved).unwrap();
+            assert_eq!(
+                document.paragraph("1A000070"),
+                reopened.paragraph("1A000070")
+            );
+        }
+
+        let mut document = Document::open(&source).unwrap();
+        let version = document.version();
+        let mut suggested = prepend.clone();
+        suggested["suggest"] = json!({ "author": REVIEWER, "date": DATE });
+        for step in [insert_text("1A000070", "X"), suggested] {
             let batch = request(&document, json!([step]));
             for result in [
                 document.validate_edits(&batch).map(|_| ()),
@@ -1201,25 +1220,36 @@ fn deleting_paragraph_drops_mark_format_revision_as_before() {
 
 const SIZE_DEFAULTS: &str = r#"<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults>"#;
 
-fn assert_cell_typing_refused(styles: &str, content: &str) {
-    let cell = CELL.replace("<w:r><w:t>Cell text</w:t></w:r>", content);
-    let source = package_with_styles(&[UNTOUCHED, &cell].concat(), Some(styles));
-    let mut document = Document::open(&source).unwrap();
-    let mut step = insert_text("1A000040", "Answer");
-    step["target"]["story"] = json!("body:t0:r0c0");
-    let batch = request(&document, json!([step]));
-    assert!(matches!(
-        document.apply_edits(&batch),
-        Err(Error::SessionSave(SessionSaveError::Unsupported(
-            Unsupported::NestedParagraph
-        )))
-    ));
-    assert_eq!(document.save().unwrap(), source);
+/// Types into an empty paragraph of `content` in a cell and in the body, which save alike.
+fn assert_cell_typing_matches_the_body(styles: &str, content: &str) {
+    let typed = |cell: bool| {
+        let body = if cell {
+            CELL.replace("<w:r><w:t>Cell text</w:t></w:r>", content)
+        } else {
+            format!(r#"<w:p w14:paraId="1A000040">{content}</w:p>"#)
+        };
+        let source = package_with_styles(&[UNTOUCHED, &body].concat(), Some(styles));
+        let mut document = Document::open(&source).unwrap();
+        let batch = request(&document, json!([empty_insert("Answer", None, cell)]));
+        match document.apply_edits(&batch) {
+            Ok(applied) => {
+                assert!(applied.unwrap().applied, "in a cell: {cell}");
+                check_empty_insert(&document, "Answer");
+                Some(document.paragraph("1A000040").unwrap().content.clone())
+            }
+            Err(Error::SessionSave(SessionSaveError::Unsupported(_))) => {
+                assert_eq!(document.save().unwrap(), source, "in a cell: {cell}");
+                None
+            }
+            Err(error) => panic!("in a cell: {cell}: {error:?}"),
+        }
+    };
+    assert_eq!(typed(true), typed(false), "{content}");
 }
 
 #[test]
-fn typing_into_a_directly_bold_empty_cell_run_is_refused() {
-    assert_cell_typing_refused(SIZE_DEFAULTS, "<w:r><w:rPr><w:b/></w:rPr><w:t/></w:r>");
+fn typing_into_a_directly_bold_empty_cell_run_matches_the_body() {
+    assert_cell_typing_matches_the_body(SIZE_DEFAULTS, "<w:r><w:rPr><w:b/></w:rPr><w:t/></w:r>");
 }
 
 #[test]
@@ -1247,8 +1277,8 @@ fn typing_into_an_empty_bold_cell_run_without_inherited_formatting_saves() {
 }
 
 #[test]
-fn typing_into_a_cell_with_a_complex_script_bold_mark_is_refused() {
-    assert_cell_typing_refused(SIZE_DEFAULTS, "<w:pPr><w:rPr><w:bCs/></w:rPr></w:pPr>");
+fn typing_into_a_cell_with_a_complex_script_bold_mark_matches_the_body() {
+    assert_cell_typing_matches_the_body(SIZE_DEFAULTS, "<w:pPr><w:rPr><w:bCs/></w:rPr></w:pPr>");
 }
 
 #[test]
@@ -1266,9 +1296,9 @@ fn default_character_style_italic_is_written_directly_as_before() {
 }
 
 #[test]
-fn typing_into_a_cell_with_inherited_rtl_is_refused_as_before() {
+fn typing_into_a_cell_with_inherited_rtl_matches_the_body() {
     let style = r#"<w:style w:type="paragraph" w:styleId="RTL"><w:name w:val="RTL"/><w:rPr><w:rtl/></w:rPr></w:style>"#;
-    assert_cell_typing_refused(style, r#"<w:pPr><w:pStyle w:val="RTL"/></w:pPr>"#);
+    assert_cell_typing_matches_the_body(style, r#"<w:pPr><w:pStyle w:val="RTL"/></w:pPr>"#);
 }
 
 fn save_bold_cell_edit(mut step: Value, neighbour: &str) -> Vec<u8> {
@@ -1380,16 +1410,6 @@ fn empty_paragraph_typing_matches_the_saved_run() {
                 step["target"]["story"] = json!("body:t0:r0c0");
             }
             let batch = request(&document, json!([step]));
-            if cell && content.starts_with("<w:hyperlink") {
-                assert!(matches!(
-                    document.apply_edits(&batch),
-                    Err(Error::SessionSave(SessionSaveError::Unsupported(
-                        Unsupported::NestedParagraph
-                    )))
-                ));
-                assert_eq!(document.save().unwrap(), source);
-                continue;
-            }
             document.apply_edits(&batch).unwrap().unwrap();
             let saved = document.save_report().unwrap();
             assert!(!saved.whole_model_write);
@@ -1636,9 +1656,10 @@ fn empty_paragraph_insertion_matrix() {
                         kind: "bookmarks".to_owned(),
                         paragraph: 1,
                     }),
-                    (_, true, "bold")
-                    | ("two runs" | "hyperlink" | "bookmark", true, _)
-                    | ("b" | "i" | "sz" | "color", true, _) => Some(Unsupported::NestedParagraph),
+                    ("bookmark", true, _)
+                    | ("two runs" | "hyperlink" | "b" | "i" | "sz" | "color", true, "tab") => {
+                        Some(Unsupported::NestedParagraph)
+                    }
                     _ => None,
                 };
                 let mut document = match Document::open(&source) {

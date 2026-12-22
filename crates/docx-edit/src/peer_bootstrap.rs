@@ -115,6 +115,8 @@ impl EditingDoc {
         self.require_empty_peer()?;
         let update = Update::decode_v1(state)
             .map_err(|error| PeerMetadataError::InvalidState(error.to_string()))?;
+        crate::comment_seed::check_update(self.client_id, state)
+            .map_err(|error| PeerMetadataError::InvalidState(error.to_string()))?;
         let (source, digest) = match source {
             Some(source) => {
                 let digest = crate::seed::package_digest(&source);
@@ -1480,7 +1482,11 @@ mod tests {
         ] {
             let mut accepted = wire.clone();
             if case == "orphan-continuation" {
-                accepted["source"]["read"]["comments"][0]["body"] = json!([{
+                let comment = &mut accepted["source"]["read"]["comments"][0];
+                if comment.get("seed_body").is_none() {
+                    comment["seed_body"] = comment["body"].clone();
+                }
+                comment["body"] = json!([{
                     "type": "table", "columnWidths": [900, 900],
                     "rows": [{ "cells": [
                         { "formatting": { "vMerge": "continue" }, "content": [] },

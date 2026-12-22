@@ -1,11 +1,13 @@
 //! Style definitions and insertion-ordered `basedOn` resolution.
 
+use std::collections::BTreeMap;
+
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 
 use crate::formatting::{
-    ParagraphFormatting, TableCellFormatting, TableFormatting, TableRowFormatting, TextFormatting,
-    merge_cell_formatting, merge_paragraph_formatting, merge_row_formatting,
+    ParagraphFormatting, RunLanguage, TableCellFormatting, TableFormatting, TableRowFormatting,
+    TextFormatting, merge_cell_formatting, merge_paragraph_formatting, merge_row_formatting,
     merge_table_formatting, merge_text_formatting, parse_paragraph_properties,
     parse_run_properties, parse_table_cell_properties, parse_table_properties,
     parse_table_row_properties,
@@ -117,6 +119,40 @@ pub fn parse_styles(
     }
     let document = parse_xml(xml, part, budget)?;
     parse_style_map(document.root(), theme, part, budget)
+}
+
+/// The languages each style of `xml` states itself, by style id, and the document defaults under
+/// an empty one, as [`parse_style_definitions`] reads them before inheritance.
+#[doc(hidden)]
+pub fn direct_style_languages(
+    xml: &[u8],
+    part: &str,
+    budget: &mut ParseBudget<'_>,
+) -> Result<BTreeMap<String, RunLanguage>, ParseError> {
+    let document = parse_xml(xml, part, budget)?;
+    let mut languages = BTreeMap::new();
+    let Some(root) = document.root() else {
+        return Ok(languages);
+    };
+    let language = |properties: Option<&XmlElement>| {
+        parse_run_properties(properties, None)
+            .and_then(|properties| properties.language)
+            .unwrap_or_default()
+    };
+    let defaults = root
+        .child("w", "docDefaults")
+        .and_then(|defaults| defaults.child("w", "rPrDefault"))
+        .and_then(|defaults| defaults.child("w", "rPr"));
+    languages.insert(String::new(), language(defaults));
+    for style in root.children_named("w", "style") {
+        if let Some(id) = style
+            .attribute(Some("w"), "styleId")
+            .filter(|id| !id.is_empty())
+        {
+            languages.insert(id.to_owned(), language(style.child("w", "rPr")));
+        }
+    }
+    Ok(languages)
 }
 
 pub fn parse_style_definitions(

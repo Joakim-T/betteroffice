@@ -21,6 +21,10 @@ use super::paragraph_patch::NamespaceScopes;
 use super::s13::element_span;
 use super::xml_writer::js_number;
 
+mod comment_markers;
+
+pub(super) use comment_markers::{lost_markup, paragraph_content, part_loss, placed_markers};
+
 const W_NAMESPACE: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
 /// What the XML written for an unchanged paragraph must agree on with its source XML for the
@@ -2127,6 +2131,71 @@ pub(crate) struct SavedComments<'a> {
     pub deleted: &'a HashSet<String>,
     /// The comment markers the saved model holds anywhere in the document.
     pub held: &'a CommentKeys,
+    /// The IDs of the comments the save defines, only for a save whose caller reads their ranges
+    /// back: a changed paragraph may then open or close other comment ranges than its source.
+    pub defined: Option<&'a HashSet<String>>,
+}
+
+fn has_comment_markers(xml: &str) -> bool {
+    xml.contains("<w:comment")
+}
+
+/// Whether `patched`, a paragraph's patched source XML, holds the markers of the comments
+/// `defined` that the model writes in it as `written`.
+pub(super) fn carries_comment_markers(
+    patched: &str,
+    written: &str,
+    defined: &HashSet<String>,
+) -> bool {
+    if !has_comment_markers(patched) && !has_comment_markers(written) {
+        return true;
+    }
+    let markers = |xml: &str| -> CommentKeys {
+        let mut keys = comment_keys(xml);
+        keys.retain(|key| defined.contains(&key.1));
+        keys
+    };
+    markers(patched) == markers(written)
+}
+
+/// Whether `written` places other comment markers than `source` in one paragraph, or places
+/// them elsewhere in its text.
+pub(super) fn reanchors_comments(source: &str, written: &str) -> bool {
+    if !has_comment_markers(source) && !has_comment_markers(written) {
+        return false;
+    }
+    marks(source)
+        .zip(marks(written))
+        .is_some_and(|(source, written)| source.comments != written.comments)
+}
+
+fn without_comment_ranges(xml: &str) -> Option<String> {
+    let mut output = String::with_capacity(xml.len());
+    let mut cursor = 0;
+    for tag in tags(xml)? {
+        if matches!(tag.name, "w:commentRangeStart" | "w:commentRangeEnd") {
+            output.push_str(&xml[cursor..tag.range.start]);
+            cursor = tag.range.end;
+        }
+    }
+    output.push_str(&xml[cursor..]);
+    Some(output)
+}
+
+/// The comment ranges `xml` does not both open and close, by ID.
+fn open_comment_ranges(xml: &str) -> Option<BTreeMap<String, isize>> {
+    let mut open = BTreeMap::new();
+    for tag in tags(xml)? {
+        let step = match tag.name {
+            "w:commentRangeStart" if !tag.end => 1,
+            "w:commentRangeEnd" if !tag.end => -1,
+            _ => continue,
+        };
+        let id = canonical_id(unescaped(xml, attribute(&tag, "w:id")?)?);
+        *open.entry(id).or_insert(0) += step;
+    }
+    open.retain(|_, count| *count != 0);
+    Some(open)
 }
 
 /// The comment markers of `xml` that carry an ID, by element name and canonical ID.
@@ -3040,10 +3109,33 @@ fn splice_story_part_inner(
             || (!removed.contains(ordinal)
                 && layout.parents.get(ordinal) == Some(&BLOCK_CONTROL_CONTENT))
     };
+    let reanchors = options.comments.defined.is_some();
+    let ranges_compared = std::cell::Cell::new(false);
+    let compared = |xml| {
+        if reanchors && has_comment_markers(xml) {
+            ranges_compared.set(true);
+            without_comment_ranges(xml).map(Cow::Owned)
+        } else {
+            Some(Cow::Borrowed(xml))
+        }
+    };
     for ordinal in replaced.iter().chain(&removed) {
         let paragraph = &source[spans[ordinal].clone()];
+        // The caller has checked the loss in planned paragraphs.
+        if reanchors
+            && !changed.contains(ordinal)
+            && written.get(ordinal).is_some_and(|xml| {
+                reanchors_comments(paragraph, xml) && !lost_markup(paragraph, xml).is_empty()
+            })
+        {
+            return None;
+        }
+        let paragraph: Cow<str> = compared(paragraph)?;
+        let paragraph = paragraph.as_ref();
         let admitted = match written.get(ordinal) {
             Some(xml) => {
+                let xml: Cow<str> = compared(xml.as_str())?;
+                let xml = xml.as_ref();
                 let legacy = (!part.paragraph_patches.is_empty()
                     || !part.legacy_paragraphs.is_empty())
                     && changed.contains(ordinal)
@@ -3088,7 +3180,7 @@ fn splice_story_part_inner(
                 .edges
                 .get(&anchor.ordinal())
                 .is_some_and(|edges| edges.admit(*anchor))
-            || !simple(xml)?
+            || !simple(&compared(*xml)?)?
         {
             return None;
         }
@@ -3260,6 +3352,9 @@ fn splice_story_part_inner(
     }
     let output = fragments.concat();
     if !recorded.moved_field_ends.is_empty() && !keeps_field_characters(&source, &output) {
+        return None;
+    }
+    if ranges_compared.get() && open_comment_ranges(&output)? != open_comment_ranges(&source)? {
         return None;
     }
     options.replace_reasons.extend(tables.reasons);
@@ -3989,6 +4084,7 @@ mod tests {
         SavedComments {
             deleted: &DELETED,
             held: &HELD,
+            defined: None,
         }
     }
 
@@ -4075,6 +4171,7 @@ mod tests {
         let comments = SavedComments {
             deleted: &deleted,
             held: &held,
+            defined: None,
         };
         let unloaded = unloaded_comment_markers(source, [written], comments);
         assert_eq!(
@@ -4143,6 +4240,7 @@ mod tests {
         let comments = SavedComments {
             deleted: &deleted,
             held,
+            defined: None,
         };
         let none = BTreeMap::new();
         [

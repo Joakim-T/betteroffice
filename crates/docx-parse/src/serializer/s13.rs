@@ -19,18 +19,20 @@ use crate::header_footer::HeaderFooter;
 use crate::image::Image;
 use crate::inline::{Hyperlink, InlineNode, Run, RunContent};
 use crate::notes::Note;
-use crate::numbering::NumberingDefinitions;
+use crate::numbering::{NumberingDefinitions, parse_numbering};
 use crate::paragraph::{Paragraph, ParagraphContent};
 use crate::paragraph_identity::parse_paragraph_id;
 use crate::paragraph_patch::{ParagraphPatchError, PatchErrorCode};
 use crate::relationships::{
-    Relationship, TargetMode, relationship_part_path, relationship_types, resolve_relative_path,
+    Relationship, TargetMode, note_target_path, parse_relationships, relationship_part_path,
+    relationship_types, resolve_relative_path,
 };
 use crate::table::{Table, TableCell};
 use crate::vml::Watermark;
 use crate::xml::{ParseBudget, ParseError, XmlElement, namespaces, parse_xml};
 
 use super::comment_references::{ParagraphLocation, normalize_comment_references};
+use super::comment_splice::CommentCompanions;
 use super::context::{S13SaveReport, SerializerContext};
 use super::field_spans::FieldSpans;
 use super::numbering::serialize_numbering_xml;
@@ -38,6 +40,10 @@ use super::paragraph::serialize_paragraph;
 use super::paragraph_ids::{
     COMMENTS_PART, S13ParagraphIds, S13SplicedPart, S13TouchedPart, S13WholePart,
     apply_assignments, comment_companions, model_paragraph_ids, patch_comment_parts, patch_part,
+};
+use super::paragraph_patch::created_lists::{
+    CreatedList, created_lists, numbering_content_type, numbering_relationship,
+    numbering_with_lists,
 };
 use super::parts::{
     serialize_comments_extended_part, serialize_comments_extensible_part,
@@ -48,12 +54,12 @@ use super::raw::{validate_math_subtree, validate_raw_subtree, validate_replayed_
 use super::s10::SerializerDeterminism;
 use super::xml_writer::escape_xml;
 
-const EMPTY_RELS_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"></Relationships>";
+pub(super) const EMPTY_RELS_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"></Relationships>";
 const HEADER_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml";
 const FOOTER_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml";
-const NUMBERING_CONTENT_TYPE: &str =
+pub(super) const NUMBERING_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
 const COMMENTS_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml";
@@ -184,6 +190,85 @@ pub fn write_docx_s13_parts(
     write_docx_s13_parts_with_report(request, original_parts, source).map(|(bytes, _)| bytes)
 }
 
+/// The parts [`prepare_docx_s13_parts`] wrote, before a container is assembled from them.
+#[derive(Clone, Debug, Default)]
+pub struct S13PreparedParts {
+    /// Parts whose bytes differ from the original, then those added, in archive order.
+    pub written: Vec<(String, Vec<u8>)>,
+    /// Written story parts, and a rewritten comments part, serialized whole from the model
+    /// because no splice of them held.
+    pub whole: Vec<String>,
+    pub report: S13SaveReport,
+}
+
+/// Everything [`write_docx_s13_parts_with_report`] does short of assembling the container, for a
+/// caller that verifies the parts. Unedited comments keep all their parts. Where the save is not
+/// selective and defines or removes comments, whose ranges the caller must read back, those may
+/// move between edited paragraphs, and a paragraph patch without the model's markers is an error.
+/// So are a planned edit the save does not write and several edits of one shared header or footer.
+/// Notes of a spliced part are written from their content, not their verbatim XML.
+pub fn prepare_docx_s13_parts(
+    request: S13SaveRequest,
+    original_parts: &[(String, Vec<u8>)],
+    source: Option<&[u8]>,
+) -> Result<S13PreparedParts, ParseError> {
+    let limits = save_limits();
+    let depth = crate::nesting::scan_package(original_parts, true);
+    crate::nesting::with_nesting_stack(depth, move || {
+        write_package(request, original_parts, source, limits, depth, None, true)
+            .map(PackageWrite::into_prepared)
+    })
+}
+
+/// Refuses `text`, bound for the part at `path`, that holds a character XML forbids.
+pub fn check_xml_characters(path: &str, text: &str) -> Result<(), ParseError> {
+    match text
+        .chars()
+        .find(|character| !crate::xml::is_legal_xml_character(*character))
+    {
+        Some(illegal) => Err(save_error(format!(
+            "{path} holds U+{:04X}, which XML forbids",
+            illegal as u32
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a written XML part a conforming reader rejects: bytes that are not UTF-8, a character
+/// or reference outside XML's range, or malformed markup.
+pub fn check_written_xml(
+    path: &str,
+    bytes: &[u8],
+    limits: &crate::ParseLimits,
+) -> Result<(), ParseError> {
+    let xml = std::str::from_utf8(bytes)
+        .map_err(|error| save_error(format!("{path} is not UTF-8: {error}")))?;
+    check_xml_characters(path, xml)?;
+    let document = parse_xml(bytes, path, &mut ParseBudget::new(limits))?;
+    if document.root().is_none() {
+        return Err(save_error(format!("{path} has no root element")));
+    }
+    Ok(())
+}
+
+/// The main document's blocks as `parts` hold them, paragraphs carrying their source ordinals;
+/// `None` when they do not parse.
+pub fn read_written_body(
+    parts: &[(String, Vec<u8>)],
+    limits: &crate::ParseLimits,
+) -> Option<Vec<BlockContent>> {
+    crate::s9::source_body_blocks(parts, None, limits)
+}
+
+/// The package as `parts` hold it: body, headers, footers, notes and separators, their paragraphs
+/// carrying the source ordinals of their own part; `None` when it does not parse.
+pub fn read_written_package(
+    parts: &[(String, Vec<u8>)],
+    limits: &crate::ParseLimits,
+) -> Option<crate::s9::S9PackageWire> {
+    crate::s9::source_package(parts, None, limits)
+}
+
 /// [`write_docx_s13_parts`] returning the save's diagnostics beside its bytes.
 pub fn write_docx_s13_parts_with_report(
     request: S13SaveRequest,
@@ -235,13 +320,63 @@ pub(crate) fn write_json_with_report(
 }
 
 fn write_parts(
-    mut request: S13SaveRequest,
+    request: S13SaveRequest,
     original_parts: &[(String, Vec<u8>)],
     source: Option<&[u8]>,
     limits: crate::ParseLimits,
     depth: usize,
     body_source_ordinals: Option<&BodySourceOrdinals>,
 ) -> Result<(Vec<u8>, S13SaveReport), ParseError> {
+    let written = write_package(
+        request,
+        original_parts,
+        source,
+        limits,
+        depth,
+        body_source_ordinals,
+        false,
+    )?;
+    Ok((rezip_package(&written.package, source)?, written.report))
+}
+
+struct PackageWrite<'a> {
+    package: Package<'a>,
+    whole: HashSet<String>,
+    report: S13SaveReport,
+}
+
+impl<'a> PackageWrite<'a> {
+    fn new(package: Package<'a>, report: S13SaveReport) -> Self {
+        Self {
+            package,
+            whole: HashSet::new(),
+            report,
+        }
+    }
+
+    fn into_prepared(self) -> S13PreparedParts {
+        let written = self.package.into_written();
+        S13PreparedParts {
+            whole: written
+                .iter()
+                .filter(|(path, _)| self.whole.contains(path))
+                .map(|(path, _)| path.clone())
+                .collect(),
+            written,
+            report: self.report,
+        }
+    }
+}
+
+fn write_package<'a>(
+    mut request: S13SaveRequest,
+    original_parts: &'a [(String, Vec<u8>)],
+    source: Option<&[u8]>,
+    limits: crate::ParseLimits,
+    depth: usize,
+    body_source_ordinals: Option<&BodySourceOrdinals>,
+    verified: bool,
+) -> Result<PackageWrite<'a>, ParseError> {
     request.determinism.validate()?;
     let mut budget = crate::xml::ParseBudget::new(&limits);
     let document_path = crate::relationships::office_document_path(original_parts, &mut budget)?;
@@ -370,10 +505,30 @@ fn write_parts(
             build_source_patched_document_xml(&request.document, original, sources, &mut context)?;
         package.set_text("word/document.xml", patched);
         update_core_part(&request.options, &mut package, context.now());
-        let bytes = rezip_package(&package, source)?;
-        return Ok((bytes, context.take_report()));
+        return Ok(PackageWrite::new(package, context.take_report()));
+    }
+    for (kind, part, notes) in [
+        (
+            "footnotes",
+            &package.footnotes,
+            [&request.footnotes, &request.footnote_separators],
+        ),
+        (
+            "endnotes",
+            &package.endnotes,
+            [&request.endnotes, &request.endnote_separators],
+        ),
+    ] {
+        if part.path.is_empty() && notes.iter().any(|notes| !notes.is_empty()) {
+            return Err(save_error(format!(
+                "the document's relationships name no single {kind} part"
+            )));
+        }
     }
     let relationships: IndexMap<_, _> = request.relationship_entries.iter().cloned().collect();
+    write_shared_stories_once(&mut request, &relationships, &package, verified, || {
+        crate::s9::source_package(original_parts, source, &limits)
+    })?;
     let reports_dropped = request.paragraph_ids.is_some();
     let paragraph_ids = request.paragraph_ids.take().unwrap_or_default();
     paragraph_ids.validate()?;
@@ -395,7 +550,7 @@ fn write_parts(
                 .ok_or_else(|| save_error("unsafe section XML patch"))?;
             package.set_text("word/document.xml", patched);
             update_core_part(&request.options, &mut package, &request.determinism.now);
-            return Ok((rezip_package(&package, source)?, S13SaveReport::default()));
+            return Ok(PackageWrite::new(package, S13SaveReport::default()));
         }
     }
     apply_paragraph_id_assignments(&mut request, &paragraph_ids, &relationships, &package)?;
@@ -431,6 +586,22 @@ fn write_parts(
         .filter(|part| part.part != COMMENTS_PART && !patched.contains_key(part.part.as_str()))
         .map(|part| (package.resolve_path(&part.part).to_owned(), part))
         .collect();
+    if verified {
+        // A spliced part keeps the source markup itself, and verbatim XML would hide the edits.
+        for (path, notes) in [
+            (&package.footnotes.path, &mut request.footnotes),
+            (&package.footnotes.path, &mut request.footnote_separators),
+            (&package.endnotes.path, &mut request.endnotes),
+            (&package.endnotes.path, &mut request.endnote_separators),
+        ] {
+            if spliced.contains_key(path) {
+                for note in notes {
+                    note.verbatim_xml = None;
+                    note.source_ordinal = None;
+                }
+            }
+        }
+    }
     let whole: HashMap<String, &S13WholePart> = paragraph_ids
         .whole_parts
         .iter()
@@ -454,6 +625,20 @@ fn write_parts(
     } else {
         super::splice::CommentKeys::new()
     };
+    let writes_comments = !removed_comments.is_empty()
+        || request
+            .document
+            .comments
+            .as_ref()
+            .is_some_and(|comments| !comments.is_empty());
+    let reads_comments_back = verified && request.selective.is_none() && writes_comments;
+    let comment_ids: HashSet<String> = request
+        .document
+        .comments
+        .iter()
+        .flatten()
+        .map(|comment| super::xml_writer::js_number(comment.id))
+        .collect();
     let stories = StoryParts {
         spliced: &spliced,
         kept_as_source: &kept_as_source,
@@ -469,8 +654,16 @@ fn write_parts(
         comments: super::splice::SavedComments {
             deleted: &removed_comments,
             held: &held_comments,
+            defined: reads_comments_back.then_some(&comment_ids),
         },
+        comment_ids: &comment_ids,
         processed: RefCell::new(HashSet::new()),
+        written_whole: RefCell::new(HashSet::new()),
+        marked: RefCell::new(Vec::new()),
+        source_body: OnceCell::new(),
+        original_parts,
+        limits: &limits,
+        document_path: package.document_path.clone(),
     };
 
     let preserved = |path: &str| patched_parts.contains_key(package.resolve_path(path));
@@ -487,9 +680,7 @@ fn write_parts(
                         && !relationship.target.is_empty()
                         && relationship.target_mode != Some(TargetMode::External)
                 })
-                .and_then(|relationship| {
-                    resolve_relative_path(&package.document_path, &relationship.target).ok()
-                })
+                .and_then(|relationship| package.target_path(&relationship.target).ok())
                 .filter(|path| !preserved(path))
                 .map_or(Written::Nothing, |_| Written::Everything)
         };
@@ -511,13 +702,13 @@ fn write_parts(
             SavedStory::Footer(index) => {
                 part(&request.footer_entries, index, relationship_types::FOOTER)
             }
-            SavedStory::Footnote(index) => note(&request.footnotes[index], "word/footnotes.xml"),
+            SavedStory::Footnote(index) => note(&request.footnotes[index], &package.footnotes.path),
             SavedStory::FootnoteSeparator(index) => {
-                note(&request.footnote_separators[index], "word/footnotes.xml")
+                note(&request.footnote_separators[index], &package.footnotes.path)
             }
-            SavedStory::Endnote(index) => note(&request.endnotes[index], "word/endnotes.xml"),
+            SavedStory::Endnote(index) => note(&request.endnotes[index], &package.endnotes.path),
             SavedStory::EndnoteSeparator(index) => {
-                note(&request.endnote_separators[index], "word/endnotes.xml")
+                note(&request.endnote_separators[index], &package.endnotes.path)
             }
         }
     });
@@ -655,9 +846,7 @@ fn write_parts(
                 relationship_types::HEADER | relationship_types::FOOTER
             ) && relationship.target_mode != Some(TargetMode::External)
         })
-        .filter_map(|relationship| {
-            resolve_relative_path(&package.document_path, &relationship.target).ok()
-        })
+        .filter_map(|relationship| package.target_path(&relationship.target).ok())
         .collect();
     for path in story_parts {
         if let Some(bytes) = patched_parts.remove(&path) {
@@ -667,9 +856,22 @@ fn write_parts(
 
     if request.selective.is_none() {
         ensure_header_footer_parts(&relationships, &mut package)?;
-        ensure_numbering_part(request.numbering.as_ref(), &mut package);
+        ensure_numbering_part(request.numbering.as_ref(), &limits, &mut package)?;
     }
 
+    if verified
+        && patched.contains_key(COMMENTS_PART)
+        && let Some(comments) = &request.document.comments
+        && !super::comment_splice::holds_source_comments(
+            original_parts,
+            &request.determinism.seed,
+            comments,
+        )?
+    {
+        return Err(save_error(
+            "changed comments in a part planned as its source bytes",
+        ));
+    }
     let patched_comments = patched.get(COMMENTS_PART).and_then(|ids| {
         let companions = comment_companions().map(|path| (path, package.original_bytes(path)));
         patch_comment_parts(package.original_bytes(COMMENTS_PART)?, &companions, ids)
@@ -694,13 +896,17 @@ fn write_parts(
             }
             context.reserve_paragraph_ids(reserved);
         }
-        serialize_comment_parts(
+        let whole = serialize_comment_parts(
             &request.document,
             &mut package,
             &mut context,
             &request.determinism.seed,
             !patched.contains_key(COMMENTS_PART) && !assignments.contains_key(COMMENTS_PART),
+            verified,
         )?;
+        if whole {
+            stories.wrote_whole(COMMENTS_PART);
+        }
     }
 
     let document_rels = package
@@ -725,14 +931,12 @@ fn write_parts(
         }
     }
     for (notes, rels_path) in [
-        (
-            &request.footnote_separators,
-            "word/_rels/footnotes.xml.rels",
-        ),
-        (&request.footnotes, "word/_rels/footnotes.xml.rels"),
-        (&request.endnote_separators, "word/_rels/endnotes.xml.rels"),
-        (&request.endnotes, "word/_rels/endnotes.xml.rels"),
+        (&request.footnote_separators, &package.footnotes),
+        (&request.footnotes, &package.footnotes),
+        (&request.endnote_separators, &package.endnotes),
+        (&request.endnotes, &package.endnotes),
     ] {
+        let rels_path = rels_path.relationships_path.as_str();
         let rels_xml = package.text(rels_path).unwrap_or_default();
         for note in notes {
             warn_about_dangling_opaque_refs(&note.content, &rels_xml, rels_path, &mut context);
@@ -742,20 +946,21 @@ fn write_parts(
     if request.selective.is_none() {
         for (path, mut notes, content, serialize) in [
             (
-                "word/footnotes.xml",
+                package.footnotes.path.clone(),
                 request.footnote_separators,
                 request.footnotes,
                 serialize_footnotes_part
                     as fn(&[Note], &mut SerializerContext) -> Result<String, ParseError>,
             ),
             (
-                "word/endnotes.xml",
+                package.endnotes.path.clone(),
                 request.endnote_separators,
                 request.endnotes,
                 serialize_endnotes_part,
             ),
         ] {
             notes.extend(content);
+            let path = path.as_str();
             if let Some(bytes) = patched_parts.remove(path) {
                 package.set(path, bytes);
             } else if !notes.is_empty() {
@@ -780,8 +985,13 @@ fn write_parts(
     }
 
     for part in &paragraph_ids.spliced_parts {
-        if part.table_patches.is_empty()
-            && (!part.paragraph_patches.is_empty() || !part.legacy_paragraphs.is_empty())
+        let patches = part.table_patches.is_empty()
+            && (!part.paragraph_patches.is_empty() || !part.legacy_paragraphs.is_empty());
+        let edits = !part.changed.is_empty()
+            || !part.inserted.is_empty()
+            || !part.removed.is_empty()
+            || !part.table_patches.is_empty();
+        if (patches || (verified && edits))
             && !stories
                 .processed
                 .borrow()
@@ -796,19 +1006,17 @@ fn write_parts(
         }
     }
     if !removed_comments.is_empty() {
-        let mut parts = HashSet::from([package.document_path.clone()]);
+        let mut parts = HashSet::from([
+            package.document_path.clone(),
+            package.footnotes.path.clone(),
+            package.endnotes.path.clone(),
+        ]);
         for relationship in relationships.values() {
             if matches!(
                 relationship.relationship_type.as_str(),
-                relationship_types::HEADER
-                    | relationship_types::FOOTER
-                    | relationship_types::FOOTNOTES
-                    | relationship_types::ENDNOTES
+                relationship_types::HEADER | relationship_types::FOOTER
             ) {
-                parts.insert(resolve_relative_path(
-                    &package.document_path,
-                    &relationship.target,
-                )?);
+                parts.insert(package.target_path(&relationship.target)?);
             }
         }
         let updated = package
@@ -828,8 +1036,11 @@ fn write_parts(
         }
     }
     update_core_part(&request.options, &mut package, context.now());
-    let bytes = rezip_package(&package, source)?;
-    Ok((bytes, context.take_report()))
+    Ok(PackageWrite {
+        whole: stories.written_whole.take(),
+        package,
+        report: context.take_report(),
+    })
 }
 
 /// Authored chart placements in one story part, keyed by relationship id.
@@ -1104,6 +1315,16 @@ struct Package<'a> {
     positions: HashMap<String, usize>,
     document_path: String,
     document_relationships_path: String,
+    footnotes: NotePart,
+    endnotes: NotePart,
+}
+
+/// Where a package keeps its footnotes or its endnotes; empty paths when its relationships name no
+/// single part for them.
+#[derive(Clone, Debug, Default)]
+struct NotePart {
+    path: String,
+    relationships_path: String,
 }
 
 impl<'a> Package<'a> {
@@ -1115,14 +1336,38 @@ impl<'a> Package<'a> {
             .collect();
         let document_relationships_path =
             crate::relationships::relationship_part_path(&document_path);
-        Self {
+        let limits = save_limits();
+        let relationships = original
+            .iter()
+            .find(|(path, _)| path.eq_ignore_ascii_case(&document_relationships_path))
+            .and_then(|(path, xml)| {
+                parse_relationships(xml, path, &mut ParseBudget::new(&limits)).ok()
+            })
+            .unwrap_or_default();
+        let targets = [true, false]
+            .map(|footnotes| note_target_path(&document_path, relationships.values(), footnotes));
+        let mut package = Self {
             original,
             appended: Vec::new(),
             overrides: HashMap::new(),
             positions,
             document_path,
             document_relationships_path,
-        }
+            footnotes: NotePart::default(),
+            endnotes: NotePart::default(),
+        };
+        let [footnotes, endnotes] = targets.map(|target| {
+            target.map_or_else(NotePart::default, |target| {
+                let path = package.part_path(target);
+                NotePart {
+                    relationships_path: package.part_path(relationship_part_path(&path)),
+                    path,
+                }
+            })
+        });
+        package.footnotes = footnotes;
+        package.endnotes = endnotes;
+        package
     }
 
     fn resolve_path<'b>(&'b self, path: &'b str) -> &'b str {
@@ -1130,6 +1375,35 @@ impl<'a> Package<'a> {
             "word/document.xml" => &self.document_path,
             "word/_rels/document.xml.rels" => &self.document_relationships_path,
             _ => path,
+        }
+    }
+
+    /// `path` as the package spells it, since part names match in any ASCII case.
+    fn part_path(&self, path: String) -> String {
+        if self.contains(&path) {
+            return path;
+        }
+        let spelled = self
+            .paths()
+            .find(|candidate| candidate.eq_ignore_ascii_case(&path))
+            .map(str::to_owned);
+        spelled.unwrap_or(path)
+    }
+
+    /// The part `target` of a main document relationship names.
+    fn target_path(&self, target: &str) -> Result<String, ParseError> {
+        resolve_relative_path(&self.document_path, target).map(|path| self.part_path(path))
+    }
+
+    /// The target prefix by which the owner of `relationships_path` reaches `word/media`.
+    fn media_directory(&self, relationships_path: &str) -> &'static str {
+        if self
+            .resolve_path(relationships_path)
+            .starts_with("word/_rels/")
+        {
+            "media"
+        } else {
+            "/word/media"
         }
     }
 
@@ -1203,6 +1477,21 @@ impl<'a> Package<'a> {
                 .map(|(path, bytes)| (path.clone(), bytes.as_slice())),
         );
         entries
+    }
+
+    /// The parts whose bytes differ from the original, then those added, in archive order.
+    fn into_written(mut self) -> Vec<(String, Vec<u8>)> {
+        let mut written: Vec<_> = self
+            .original
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (path, bytes))| {
+                let edited = self.overrides.remove(&index)?;
+                (edited != *bytes).then(|| (path.clone(), edited))
+            })
+            .collect();
+        written.append(&mut self.appended);
+        written
     }
 }
 
@@ -1321,21 +1610,19 @@ fn apply_paragraph_id_assignments(
             let path = relationships
                 .get(relationship_id)
                 .filter(|relationship| relationship.target_mode != Some(TargetMode::External))
-                .and_then(|relationship| {
-                    resolve_relative_path(&package.document_path, &relationship.target).ok()
-                });
+                .and_then(|relationship| package.target_path(&relationship.target).ok());
             if let Some(ids) = path.as_deref().and_then(|path| parts.get(path)) {
                 apply_assignments(story, ids)?;
             }
         }
     }
     for (path, notes) in [
-        ("word/footnotes.xml", &mut request.footnotes),
-        ("word/footnotes.xml", &mut request.footnote_separators),
-        ("word/endnotes.xml", &mut request.endnotes),
-        ("word/endnotes.xml", &mut request.endnote_separators),
+        (&package.footnotes.path, &mut request.footnotes),
+        (&package.footnotes.path, &mut request.footnote_separators),
+        (&package.endnotes.path, &mut request.endnotes),
+        (&package.endnotes.path, &mut request.endnote_separators),
     ] {
-        if let Some(ids) = parts.get(path) {
+        if let Some(ids) = parts.get(path.as_str()) {
             apply_assignments(notes, ids)?;
         }
     }
@@ -1355,7 +1642,7 @@ fn validate_selective_header_footer_parts(
         if relationship.target_mode == Some(TargetMode::External) {
             continue;
         }
-        let path = resolve_relative_path(&package.document_path, &relationship.target)?;
+        let path = package.target_path(&relationship.target)?;
         if !package.contains(&path) {
             return Err(save_error(format!(
                 "selective save cannot register new header/footer part {path}"
@@ -1380,7 +1667,30 @@ struct StoryParts<'r> {
     /// The comments this save deletes, whose markers its splices take out, and the comment
     /// markers its model holds.
     comments: super::splice::SavedComments<'r>,
+    /// The IDs of the comments the save defines.
+    comment_ids: &'r HashSet<String>,
     processed: RefCell<HashSet<String>>,
+    /// Parts serialized whole from the model.
+    written_whole: RefCell<HashSet<String>>,
+    /// The paragraphs of the part being written that a moved comment could cost markup the model
+    /// does not hold.
+    marked: RefCell<Vec<MarkedParagraph>>,
+    /// The source's top-level body paragraphs by ordinal.
+    source_body: OnceCell<HashMap<u32, Arc<Paragraph>>>,
+    original_parts: &'r [(String, Vec<u8>)],
+    limits: &'r crate::ParseLimits,
+    document_path: String,
+}
+
+/// The bytes one part may read and write to move comment markers in its source paragraphs. Past
+/// it they are written from the model, or refused where that loses markup.
+const PLACEMENT_BUDGET: usize = 64 << 20;
+
+struct MarkedParagraph {
+    ordinal: u32,
+    /// The content it keeps its source markup with, or why it has none.
+    placed: Result<String, &'static str>,
+    lost: Vec<String>,
 }
 
 #[cfg(test)]
@@ -1619,6 +1929,65 @@ impl StoryParts<'_> {
         keep: impl Fn(String) -> String,
         serialize: impl Fn(&mut SerializerContext) -> Result<String, ParseError>,
     ) -> Result<String, ParseError> {
+        self.marked.borrow_mut().clear();
+        let xml = self.write_unchecked(package, path, context, keep, serialize)?;
+        if self.comments.defined.is_some()
+            && !self.kept_as_source.contains(package.resolve_path(path))
+        {
+            self.check_marked(package, path, &xml)?;
+        }
+        Ok(xml)
+    }
+
+    /// Refuses `xml`, however it was written, when moving comment markers lost it other markup.
+    fn check_marked(&self, package: &Package, path: &str, xml: &str) -> Result<(), ParseError> {
+        let path = package.resolve_path(path);
+        let refuse = |ordinal, lost: &[String], reason: &str| {
+            Err(paragraph_patch_save_error(
+                path,
+                ordinal,
+                PatchErrorCode::UnsupportedStructure,
+                &format!(
+                    "marker: moving a comment would drop {} ({reason})",
+                    lost.join(", ")
+                ),
+            ))
+        };
+        // Paragraphs keep their source order, so each is looked for after the one before it.
+        let mut cursor = 0;
+        for marked in self.marked.borrow().iter() {
+            let placed = match &marked.placed {
+                Ok(placed) => placed,
+                Err(reason) => return refuse(Some(marked.ordinal), &marked.lost, reason),
+            };
+            let Some(end) = xml[cursor..].find(placed).map(|at| at + placed.len()) else {
+                let reason = "the part does not splice";
+                return refuse(Some(marked.ordinal), &marked.lost, reason);
+            };
+            cursor += end;
+        }
+        if !self.spliced.contains_key(path)
+            && let Some(source) = package
+                .original_bytes(path)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            && source != xml
+        {
+            let lost = super::splice::part_loss(source, xml);
+            if !lost.is_empty() {
+                return refuse(None, &lost, "the part has no splice plan");
+            }
+        }
+        Ok(())
+    }
+
+    fn write_unchecked(
+        &self,
+        package: &Package,
+        path: &str,
+        context: &mut SerializerContext,
+        keep: impl Fn(String) -> String,
+        serialize: impl Fn(&mut SerializerContext) -> Result<String, ParseError>,
+    ) -> Result<String, ParseError> {
         let path = package.resolve_path(path);
         context.set_chart_drawings(chart_drawings_in_part(
             &package.text(path).unwrap_or_default(),
@@ -1655,6 +2024,7 @@ impl StoryParts<'_> {
                 }
                 return Ok(source.to_owned());
             }
+            self.wrote_whole(path);
             let touched: Vec<u32> = self
                 .touched
                 .get(path)
@@ -1678,6 +2048,7 @@ impl StoryParts<'_> {
                 return Ok(written.xml);
             }
             let xml = keep(written.xml);
+            self.wrote_whole(path);
             let touched = self.edited(path, part);
             self.report_dropped(package, path, &xml, &touched, context);
             return Ok(xml);
@@ -1701,10 +2072,17 @@ impl StoryParts<'_> {
             Ok(_) if strict => Err(save_error("unsafe section paragraph splice")),
             _ => {
                 let xml = keep(serialize(context)?);
+                self.wrote_whole(path);
                 let touched = self.edited(path, part);
                 self.report_dropped(package, path, &xml, &touched, context);
                 Ok(xml)
             }
+        }
+    }
+
+    fn wrote_whole(&self, path: &str) {
+        if !self.kept_as_source.contains(path) {
+            self.written_whole.borrow_mut().insert(path.to_owned());
         }
     }
 
@@ -1922,6 +2300,12 @@ impl StoryParts<'_> {
             });
         };
         super::permissions::keep(source, part, &mut written, &mut serialized);
+        let reanchored = match self.comments.defined {
+            Some(defined) => {
+                self.place_comment_markers(source, part, &written, defined, context, &mut patched)
+            }
+            None => model_only && self.moves_only_comments(source, part, &patched, &written),
+        };
         if strict && written.conflict {
             return Err(save_error("section splice conflict"));
         }
@@ -1937,8 +2321,53 @@ impl StoryParts<'_> {
         } else {
             (part, &patched)
         };
+        let uncarried = self.comments.defined.and_then(|defined| {
+            patched.iter().find_map(|(ordinal, xml)| {
+                let model = written.written.get(ordinal)?;
+                (!super::splice::carries_comment_markers(xml, model, defined)).then_some(*ordinal)
+            })
+        });
+        if let Some(ordinal) = uncarried
+            && (!model_only || formatting_alone)
+        {
+            return Err(paragraph_patch_save_error(
+                &part.part,
+                Some(ordinal),
+                PatchErrorCode::UnsupportedStructure,
+                "marker: the patch does not hold the model's comment markers",
+            ));
+        }
         let mut reasons = Vec::new();
-        let spliced = if written.conflict {
+        // A moved comment leaves the others their patches, which hold the model's markers.
+        let beside_comments = (model_only
+            && reanchored
+            && !written.conflict
+            && uncarried.is_none()
+            && !patched.is_empty())
+        .then(|| {
+            let splice = if strict {
+                super::splice::splice_section_story_part
+            } else {
+                super::splice::splice_story_part
+            };
+            splice(
+                source,
+                &serialized,
+                &written,
+                original,
+                assignments,
+                &patched,
+                &mut reasons,
+                self.comments,
+            )
+        })
+        .flatten();
+        if beside_comments.is_none() {
+            reasons.clear();
+        }
+        let spliced = if beside_comments.is_some() {
+            beside_comments
+        } else if written.conflict {
             None
         } else if strict {
             super::splice::splice_section_story_part(
@@ -2090,6 +2519,166 @@ impl StoryParts<'_> {
     }
 }
 
+impl StoryParts<'_> {
+    /// Whether what keeps `part` from its patches is only comments moved in the paragraphs without
+    /// one, while each patch holds the comment markers of the model.
+    fn moves_only_comments(
+        &self,
+        source: &str,
+        part: &S13SplicedPart,
+        patched: &BTreeMap<u32, String>,
+        written: &super::context::RecordedParagraphs,
+    ) -> bool {
+        if patched.is_empty()
+            || part
+                .legacy_paragraphs
+                .iter()
+                .any(|legacy| !legacy.detail.starts_with("marker:"))
+        {
+            return false;
+        }
+        let Some(occurrences) = crate::paragraph_identity::paragraph_occurrences(source) else {
+            return false;
+        };
+        part.legacy_paragraphs.iter().all(|legacy| {
+            occurrences
+                .get(legacy.ordinal as usize)
+                .and_then(|occurrence| super::splice::paragraph_span(source, occurrence))
+                .zip(written.written.get(&legacy.ordinal))
+                .is_some_and(|(span, model)| {
+                    super::splice::reanchors_comments(&source[span], model)
+                })
+        }) && patched.iter().all(|(ordinal, xml)| {
+            written.written.get(ordinal).is_some_and(|model| {
+                super::splice::carries_comment_markers(xml, model, self.comment_ids)
+            })
+        })
+    }
+
+    /// Adds to `patched` the source XML of each changed paragraph whose only change is where its
+    /// comment markers are, with those moved. Lists in `marked` the paragraphs with moved markers,
+    /// and the patched ones beside them, that would lose markup written from the model. Returns
+    /// whether any paragraph's markers moved.
+    fn place_comment_markers(
+        &self,
+        source: &str,
+        part: &S13SplicedPart,
+        written: &super::context::RecordedParagraphs,
+        defined: &HashSet<String>,
+        context: &SerializerContext,
+        patched: &mut BTreeMap<u32, String>,
+    ) -> bool {
+        let mut occurrences = None;
+        let mut marked = Vec::new();
+        let mut placements = BTreeMap::new();
+        let content = |xml: &str| {
+            super::splice::paragraph_content(xml)
+                .unwrap_or(xml)
+                .to_owned()
+        };
+        let mut reanchored = HashSet::new();
+        let mut writer: Option<SerializerContext> = None;
+        let mut budget = PLACEMENT_BUDGET;
+        for &ordinal in &part.changed {
+            let Some(model) = written.written.get(&ordinal) else {
+                continue;
+            };
+            if patched
+                .get(&ordinal)
+                .is_some_and(|xml| super::splice::carries_comment_markers(xml, model, defined))
+            {
+                continue;
+            }
+            let paragraph = occurrences
+                .get_or_insert_with(|| {
+                    crate::paragraph_identity::paragraph_occurrences(source).unwrap_or_default()
+                })
+                .get(ordinal as usize)
+                .and_then(|occurrence| super::splice::paragraph_span(source, occurrence))
+                .map(|span| &source[span]);
+            let Some(paragraph) =
+                paragraph.filter(|paragraph| super::splice::reanchors_comments(paragraph, model))
+            else {
+                continue;
+            };
+            reanchored.insert(ordinal);
+            let rewritten = self
+                .source_paragraph(&part.part, ordinal)
+                .and_then(|paragraph| {
+                    let writer = writer.get_or_insert_with(|| context.clone());
+                    serialize_paragraph(paragraph, writer).ok()
+                });
+            let lost =
+                super::splice::lost_markup(paragraph, rewritten.as_deref().unwrap_or_default());
+            let placed = rewritten
+                .filter(|_| !written.carried_field_ends.contains(&ordinal))
+                .ok_or("the source paragraph is not a plain one of the body")
+                .and_then(|rewritten| {
+                    super::splice::placed_markers(
+                        paragraph,
+                        &rewritten,
+                        model,
+                        |id| defined.contains(id) || self.comments.deleted.contains(id),
+                        &mut budget,
+                    )
+                });
+            if !lost.is_empty() {
+                marked.push(MarkedParagraph {
+                    ordinal,
+                    placed: placed.clone().map(|xml| content(&xml)),
+                    lost,
+                });
+            }
+            if let Ok(placed) = placed {
+                placements.insert(ordinal, placed);
+            }
+        }
+        if !reanchored.is_empty() {
+            // A splice that fails beside a moved comment writes these from the model too.
+            for (&ordinal, xml) in patched.iter() {
+                if reanchored.contains(&ordinal) {
+                    continue;
+                }
+                let model = written.written.get(&ordinal).map_or("", String::as_str);
+                let lost = super::splice::lost_markup(xml, model);
+                if !lost.is_empty() {
+                    marked.push(MarkedParagraph {
+                        ordinal,
+                        placed: Ok(content(xml)),
+                        lost,
+                    });
+                }
+            }
+        }
+        patched.extend(placements);
+        marked.sort_by_key(|marked| marked.ordinal);
+        *self.marked.borrow_mut() = marked;
+        !reanchored.is_empty()
+    }
+
+    /// The top-level body paragraph at `ordinal` as the source holds it.
+    fn source_paragraph(&self, part: &str, ordinal: u32) -> Option<&Paragraph> {
+        if part != self.document_path && part != "word/document.xml" {
+            return None;
+        }
+        self.source_body
+            .get_or_init(|| {
+                crate::s9::source_body_blocks(self.original_parts, None, self.limits)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|block| match block {
+                        BlockContent::Paragraph(paragraph) => {
+                            Some((paragraph.source_ordinal?, paragraph))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .get(&ordinal)
+            .map(Arc::as_ref)
+    }
+}
+
 /// The ordinals of the paragraphs `part` removed or changed beyond their run formatting.
 fn edited(part: &S13SplicedPart) -> Vec<u32> {
     let format_only: HashSet<u32> = part.format_only.iter().copied().collect();
@@ -2180,6 +2769,103 @@ fn record_kept(
     });
 }
 
+/// Leaves one entry of the headers or footers that relationships to one part share: the first when
+/// all hold the same story, else the only one that differs from `source`. Several edited entries
+/// are an error where the save is `verified`, and leave the last one otherwise.
+fn write_shared_stories_once(
+    request: &mut S13SaveRequest,
+    relationships: &IndexMap<String, Relationship>,
+    package: &Package,
+    verified: bool,
+    source: impl FnOnce() -> Option<crate::s9::S9PackageWire>,
+) -> Result<(), ParseError> {
+    let source = std::cell::LazyCell::new(source);
+    for (entries, kind) in [
+        (&mut request.header_entries, relationship_types::HEADER),
+        (&mut request.footer_entries, relationship_types::FOOTER),
+    ] {
+        let mut parts: IndexMap<String, Vec<usize>> = IndexMap::new();
+        for (index, (relationship_id, _)) in entries.iter().enumerate() {
+            if let Some(relationship) =
+                written_story_relationship(relationships, relationship_id, kind)
+                && let Ok(path) = package.target_path(&relationship.target)
+            {
+                parts.entry(path).or_default().push(index);
+            }
+        }
+        let mut dropped = HashSet::new();
+        for (path, shared) in parts.iter().filter(|(_, shared)| shared.len() > 1) {
+            let stories = shared
+                .iter()
+                .map(|&index| story_model(&entries[index].1))
+                .collect::<Result<Vec<_>, _>>()?;
+            let kept = if stories.iter().all(|story| *story == stories[0]) {
+                shared[0]
+            } else {
+                let originals = (*source).as_ref().and_then(|package| {
+                    if kind == relationship_types::HEADER {
+                        package.header_entries.as_ref()
+                    } else {
+                        package.footer_entries.as_ref()
+                    }
+                });
+                let mut edited = Vec::new();
+                for (&index, story) in shared.iter().zip(&stories) {
+                    let original = originals
+                        .into_iter()
+                        .flatten()
+                        .find(|(id, _)| *id == entries[index].0)
+                        .map(|(_, story)| story_model(story))
+                        .transpose()?;
+                    if original.as_ref() != Some(story) {
+                        edited.push(index);
+                    }
+                }
+                match edited.as_slice() {
+                    [] => shared[0],
+                    [edited] => *edited,
+                    _ if verified => {
+                        return Err(save_error(format!(
+                            "relationships that share {path} hold different stories"
+                        )));
+                    }
+                    _ => shared[shared.len() - 1],
+                }
+            };
+            dropped.extend(shared.iter().copied().filter(|index| *index != kept));
+        }
+        let mut index = 0;
+        entries.retain(|_| {
+            index += 1;
+            !dropped.contains(&(index - 1))
+        });
+    }
+    Ok(())
+}
+
+/// What `story` holds, without what a parse records of where it read each paragraph.
+fn story_model(story: &HeaderFooter) -> Result<serde_json::Value, ParseError> {
+    fn strip(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(object) => {
+                object.remove("sourceOrdinal");
+                object.remove("repeatedParaId");
+                object.values_mut().for_each(strip);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut model = serde_json::to_value((
+        &story.content,
+        &story.watermark,
+        &story.custom_root_bindings,
+    ))
+    .map_err(|error| save_error(error.to_string()))?;
+    strip(&mut model);
+    Ok(model)
+}
+
 fn serialize_header_footer_parts(
     headers: &[(String, HeaderFooter)],
     footers: &[(String, HeaderFooter)],
@@ -2198,7 +2884,7 @@ fn serialize_header_footer_parts(
             else {
                 continue;
             };
-            let path = resolve_relative_path(&package.document_path, &relationship.target)?;
+            let path = package.target_path(&relationship.target)?;
             let source_path = package.resolve_path(&path);
             if let Some(source) = package
                 .original_bytes(source_path)
@@ -2286,13 +2972,47 @@ fn ensure_header_footer_parts(
     Ok(())
 }
 
-fn ensure_numbering_part(numbering: Option<&NumberingDefinitions>, package: &mut Package) {
-    let Some(numbering) = numbering else { return };
+/// Writes the numbering part a package lacks, or adds the created lists an existing one lacks.
+fn ensure_numbering_part(
+    numbering: Option<&NumberingDefinitions>,
+    limits: &crate::ParseLimits,
+    package: &mut Package,
+) -> Result<(), ParseError> {
+    let Some(numbering) = numbering else {
+        return Ok(());
+    };
     if numbering.abstract_nums.is_empty() && numbering.nums.is_empty() {
-        return;
+        return Ok(());
     }
-    if package.contains("word/numbering.xml") {
-        return;
+    let created = created_lists(numbering);
+    let path = package.part_path("word/numbering.xml".to_owned());
+    if package.contains(&path) {
+        if created.is_empty() {
+            return Ok(());
+        }
+        let source = package
+            .bytes(&path)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .ok_or_else(|| save_error(format!("{path} is not UTF-8")))?;
+        let mut budget = ParseBudget::new(limits);
+        let held = parse_numbering(Some(source.as_bytes()), &path, &mut budget)?.definitions;
+        let missing: Vec<_> = created
+            .into_iter()
+            .filter(|list| {
+                !held
+                    .nums
+                    .iter()
+                    .any(|num| num.num_id == f64::from(list.num_id))
+            })
+            .collect();
+        if !missing.is_empty() {
+            let written = numbering_with_lists(Some(source), &missing).map_err(save_error)?;
+            package.set_text(path, written);
+        }
+        return Ok(());
+    }
+    if created.len() == numbering.nums.len() && created.len() == numbering.abstract_nums.len() {
+        return add_created_numbering(&created, package);
     }
     package.set_text("word/numbering.xml", serialize_numbering_xml(numbering));
 
@@ -2321,20 +3041,44 @@ fn ensure_numbering_part(numbering: Option<&NumberingDefinitions>, package: &mut
             package.set_text(path, updated);
         }
     }
+    Ok(())
 }
 
+/// Adds a numbering part holding only `lists`, with its relationship and content type.
+fn add_created_numbering(lists: &[CreatedList], package: &mut Package) -> Result<(), ParseError> {
+    let written = numbering_with_lists(None, lists).map_err(save_error)?;
+    let path = package.part_path(package.document_relationships_path.clone());
+    let links = package.text(&path);
+    let named =
+        numbering_relationship(links.as_deref(), &package.document_path).map_err(save_error)?;
+    if links.as_deref() != Some(named.as_str()) {
+        package.set_text(path, named);
+    }
+    let types = package
+        .text("[Content_Types].xml")
+        .ok_or_else(|| save_error("the package has no content types"))?;
+    let types = numbering_content_type(&types).map_err(save_error)?;
+    package.set_text("[Content_Types].xml", types);
+    package.set_text("word/numbering.xml", written);
+    Ok(())
+}
+
+/// Writes the comment parts, returning whether an existing one was written whole.
+/// With `keep_unedited`, comments without an edit leave every part as it is, and one that only
+/// gains a paragraph ID gains no companion row.
 fn serialize_comment_parts(
     document: &DocumentBody,
     package: &mut Package,
     context: &mut SerializerContext,
     seed: &str,
     allow_source_splice: bool,
-) -> Result<(), ParseError> {
+    keep_unedited: bool,
+) -> Result<bool, ParseError> {
     let Some(comments) = document.comments.as_ref() else {
-        return Ok(());
+        return Ok(false);
     };
     if comments.is_empty() && !package.contains(COMMENTS_PART) {
-        return Ok(());
+        return Ok(false);
     }
     let mut restored;
     let comments = if comments
@@ -2365,6 +3109,7 @@ fn serialize_comment_parts(
     let (mut comments_xml, mut infos) =
         super::parts::serialize_comments_projection(comments, context)?;
     let mut spliced_companions = None;
+    let mut whole = package.original_bytes(COMMENTS_PART).is_some();
     let mut spliced_source = false;
     if let Some((source, source_context)) = source_context {
         let original_infos = infos.clone();
@@ -2377,9 +3122,16 @@ fn serialize_comment_parts(
             &mut infos,
             source_context,
         ) {
+            // Without a caller that keeps the ID itself, every comment part has to name it.
+            Ok(spliced) if spliced.identified && !keep_unedited => infos = original_infos,
             Ok(spliced) => {
                 comments_xml = spliced.xml;
-                spliced_companions = spliced.companions;
+                whole = spliced.companions == CommentCompanions::Whole;
+                match spliced.companions {
+                    CommentCompanions::Unedited if keep_unedited => return Ok(false),
+                    CommentCompanions::Spliced(rows) => spliced_companions = Some(rows),
+                    CommentCompanions::Unedited | CommentCompanions::Whole => {}
+                }
                 spliced_source = true;
             }
             Err(_) => infos = original_infos,
@@ -2387,6 +3139,9 @@ fn serialize_comment_parts(
     }
     if !spliced_source && comments.iter().any(super::parts::has_nested_bookmarks) {
         return Err(super::parts::nested_comment_bookmarks());
+    }
+    if comments_xml.is_empty() {
+        comments_xml = super::parts::empty_comments_part();
     }
     package.set_text("word/comments.xml", comments_xml);
 
@@ -2412,7 +3167,7 @@ fn serialize_comment_parts(
         }
     }
     ensure_comment_parts(package);
-    Ok(())
+    Ok(whole)
 }
 
 fn ensure_comment_parts(package: &mut Package) {
@@ -2464,10 +3219,7 @@ fn ensure_comment_parts(package: &mut Package) {
     }
 
     let path = "word/_rels/document.xml.rels";
-    let Some(relationships_xml) = package.text(path) else {
-        return;
-    };
-    let mut relationships = RelationshipsIndex::parse(relationships_xml);
+    let mut relationships = RelationshipsIndex::parse(read_rels_or_stub(package, path));
     for (part_name, _, target, relationship_type) in parts {
         if !package.contains(part_name.trim_start_matches('/'))
             || relationships.xml_contains(target)
@@ -2896,6 +3648,8 @@ fn process_new_images(
     let mut image_number = find_max_image_number(package);
     let mut extensions = HashSet::new();
 
+    let footnotes = package.footnotes.relationships_path.clone();
+    let endnotes = package.endnotes.relationships_path.clone();
     process_image_part(
         package,
         "word/_rels/document.xml.rels",
@@ -2905,7 +3659,7 @@ fn process_new_images(
     )?;
     process_image_part(
         package,
-        "word/_rels/footnotes.xml.rels",
+        &footnotes,
         request
             .footnote_separators
             .iter_mut()
@@ -2916,7 +3670,7 @@ fn process_new_images(
     )?;
     process_image_part(
         package,
-        "word/_rels/endnotes.xml.rels",
+        &endnotes,
         request
             .endnote_separators
             .iter_mut()
@@ -2962,6 +3716,7 @@ fn process_image_part<'a>(
 ) -> Result<(), ParseError> {
     let mut relationships =
         RelationshipsIndex::parse(read_rels_or_stub(package, relationships_path));
+    let media = package.media_directory(relationships_path);
     for blocks in stories {
         visit_new_images(blocks, &mut |image| {
             let Some(source) = image
@@ -2979,7 +3734,7 @@ fn process_image_part<'a>(
             relationships.push_new(
                 new_relationship_id.clone(),
                 relationship_types::IMAGE,
-                format!("media/{filename}"),
+                format!("{media}/{filename}"),
                 None,
             );
             extensions.insert(extension);
@@ -3279,8 +4034,8 @@ fn image_content_type(extension: &str) -> &'static str {
 }
 
 fn owner_relationships_path(package: &Package, target: &str) -> Result<String, ParseError> {
-    let path = resolve_relative_path(&package.document_path, target)?;
-    Ok(relationship_part_path(&path))
+    let path = package.target_path(target)?;
+    Ok(package.part_path(relationship_part_path(&path)))
 }
 
 fn process_new_watermark_images(
@@ -3309,8 +4064,7 @@ fn process_new_watermark_images(
         if relationship.target_mode == Some(TargetMode::External) {
             continue;
         }
-        let story_path = resolve_relative_path(&package.document_path, &relationship.target)?;
-        let relationships_path = relationship_part_path(&story_path);
+        let relationships_path = owner_relationships_path(package, &relationship.target)?;
         let rels = rels_parts
             .entry(relationships_path.clone())
             .or_insert_with(|| {
@@ -3348,7 +4102,10 @@ fn process_new_watermark_images(
             None
         };
         let Some(filename) = filename else { continue };
-        let target = format!("media/{filename}");
+        let target = format!(
+            "{}/{filename}",
+            package.media_directory(&relationships_path)
+        );
 
         if let Some(existing) = rels.id_for_target(&target) {
             *watermark_relationship_id = Some(existing);
@@ -3437,6 +4194,8 @@ fn process_new_hyperlinks(
     relationships: &IndexMap<String, Relationship>,
     package: &mut Package,
 ) -> Result<(), ParseError> {
+    let footnotes = package.footnotes.relationships_path.clone();
+    let endnotes = package.endnotes.relationships_path.clone();
     process_hyperlink_part(
         package,
         "word/_rels/document.xml.rels",
@@ -3444,7 +4203,7 @@ fn process_new_hyperlinks(
     );
     process_hyperlink_part(
         package,
-        "word/_rels/footnotes.xml.rels",
+        &footnotes,
         request
             .footnote_separators
             .iter_mut()
@@ -3453,7 +4212,7 @@ fn process_new_hyperlinks(
     );
     process_hyperlink_part(
         package,
-        "word/_rels/endnotes.xml.rels",
+        &endnotes,
         request
             .endnote_separators
             .iter_mut()
@@ -4719,6 +5478,48 @@ mod tests {
                 }]
             }]
         })
+    }
+
+    #[test]
+    fn a_created_list_joins_a_link_the_same_save_added_and_a_list_already_held() {
+        let list = |key: &str, num_id: u32| CreatedList {
+            key: key.to_owned(),
+            bullet: false,
+            levels: vec![("decimal".to_owned(), "%1.".to_owned())],
+            num_id,
+            abstract_num_id: num_id,
+        };
+        let read = |xml: &str| {
+            let limits = crate::ParseLimits::default();
+            let mut budget = ParseBudget::new(&limits);
+            parse_numbering(Some(xml.as_bytes()), "word/numbering.xml", &mut budget)
+                .unwrap()
+                .definitions
+        };
+        let one = numbering_with_lists(None, &[list("7:1", 1)]).unwrap();
+        let both = numbering_with_lists(None, &[list("7:1", 1), list("7:1", 2)]).unwrap();
+        let types = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"></Types>";
+        let original = [("[Content_Types].xml".to_owned(), types.as_bytes().to_vec())];
+        let mut package = Package::new(&original, "word/document.xml".to_owned());
+        let rels = "word/_rels/document.xml.rels";
+        let link = "<Relationship Id=\"rId1\" Type=\"link\" Target=\"https://example.test/\" TargetMode=\"External\"/>";
+        package.set_text(
+            rels,
+            EMPTY_RELS_XML.replace("</Relationships>", &format!("{link}</Relationships>")),
+        );
+
+        let limits = crate::ParseLimits::default();
+        ensure_numbering_part(Some(&read(&one)), &limits, &mut package).unwrap();
+        let links = package.text(rels).unwrap();
+        assert!(
+            links.contains(link) && links.contains("Id=\"rId2\""),
+            "{links}"
+        );
+        assert_eq!(package.text("word/numbering.xml").unwrap(), one);
+
+        ensure_numbering_part(Some(&read(&both)), &limits, &mut package).unwrap();
+        assert_eq!(package.text(rels).unwrap(), links);
+        assert_eq!(package.text("word/numbering.xml").unwrap(), both);
     }
 
     fn base_package(document_xml: &str) -> Vec<u8> {
@@ -5993,6 +6794,34 @@ mod tests {
             String::from_utf8_lossy(&parts["word/_rels/document.xml.rels"])
                 .contains("Id=\"rIdHeader\"")
         );
+    }
+
+    #[test]
+    fn a_new_picture_in_a_header_outside_word_targets_the_media_part() {
+        let original = base_package(
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body/></w:document>",
+        );
+        let request: S13SaveRequest = serde_json::from_value(json!({
+            "determinism": determinism(),
+            "document": { "content": [] },
+            "headerEntries": [["rIdHeader", {
+                "type": "header",
+                "hdrFtrType": "default",
+                "content": [image_paragraph("data:image/png;base64,BAUG")]
+            }]],
+            "relationshipEntries": [["rIdHeader", {
+                "id": "rIdHeader",
+                "type": relationship_types::HEADER,
+                "target": "bands/header1.xml"
+            }]],
+            "options": { "updateModifiedDate": false }
+        }))
+        .expect("request");
+        let parts = part_map(&write_docx_s13(request, &original).expect("save"));
+
+        assert_eq!(parts["word/media/image1.png"], [4, 5, 6]);
+        let rels = String::from_utf8_lossy(&parts["word/bands/_rels/header1.xml.rels"]);
+        assert!(rels.contains("Target=\"/word/media/image1.png\""), "{rels}");
     }
 
     #[test]

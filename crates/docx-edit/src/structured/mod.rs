@@ -809,7 +809,8 @@ pub fn export_package_structured(
     options: &ExportOptions,
 ) -> Result<DocxStructuredContent, ExportError> {
     let resolved = Resolved::new(options)?;
-    let parts = source::SourceParts::new(parts.to_vec());
+    let limits = docx_parse::ParseLimits::default();
+    let parts = source::SourceParts::for_envelope(parts.to_vec(), &envelope, &limits);
     snapshot(envelope, Some(&parts), &resolved)
 }
 

@@ -1015,10 +1015,18 @@ fn editor_only_paragraphs_are_not_persisted_until_authored() {
         assert_eq!(identity(&doc, key).origin, ParagraphOrigin::Authored);
         assert!(identity(&doc, key).ooxml_para_id.is_some());
     }
+    let ordinals = |text: &str| text.matches("sourceOrdinal").count();
     let state = doc.encode_state_as_update_v1();
-    assert!(
-        !String::from_utf8_lossy(&state).contains("sourceOrdinal"),
-        "occurrence ordinals are an index concern, never seeded"
+    let bodies: usize = doc
+        .list_comments()
+        .unwrap()
+        .iter()
+        .map(|comment| ordinals(&serde_json::to_string(&comment.body).unwrap()))
+        .sum();
+    assert_eq!(
+        ordinals(&String::from_utf8_lossy(&state)),
+        bodies,
+        "occurrence ordinals are an index concern, never seeded outside the parsed comment bodies"
     );
 }
 
@@ -2092,6 +2100,233 @@ fn story_parts_that_keep_their_paragraphs_splice_with_only_the_edited_ones_chang
     assert_eq!(edited.changed, vec![ordinal]);
     let header = spliced(&doc, "word/header1.xml").expect("an unchanged header splices");
     assert!(header.changed.is_empty());
+}
+
+fn touched(doc: &EditingDoc, part: &str) -> Option<Vec<u32>> {
+    doc.paragraph_save_plan()
+        .touched_parts
+        .into_iter()
+        .find_map(|(touched, ordinals)| (touched == part).then_some(ordinals))
+}
+
+fn type_at_end(doc: &EditingDoc, story: &str, text: &str) -> String {
+    let key = key_of(doc, story, text);
+    let at = doc.paragraph_mark_position(&key).unwrap();
+    doc.insert_text(&ctx(), at, "!", FormatPolicy::Plain)
+        .unwrap();
+    key
+}
+
+#[test]
+fn a_header_two_relationships_show_splices_from_its_one_edited_view() {
+    const HEADER: &str = "word/header1.xml";
+    for (edited, other) in [
+        ("hf:rIdHeader", "hf:rIdHeaderFirst"),
+        ("hf:rIdHeaderFirst", "hf:rIdHeader"),
+    ] {
+        let doc = seeded(&shared_header());
+        let unchanged = spliced(&doc, HEADER).expect("an unchanged shared header splices");
+        assert_eq!(unchanged.stories, ["hf:rIdHeader"]);
+        assert!(unchanged.changed.is_empty());
+        assert_eq!(touched(&doc, HEADER), None);
+
+        let key = type_at_end(&doc, edited, "Plain");
+        let part = spliced(&doc, HEADER).expect("one edited view splices");
+        assert_eq!(part.stories, [edited]);
+        assert_eq!(ordinal_of(&part, &key), 1);
+        assert_eq!(part.paragraphs.len(), 2);
+        assert_eq!(part.changed, [1]);
+        assert_eq!(touched(&doc, HEADER), Some(vec![1]));
+
+        type_at_end(&doc, other, "Header");
+        assert!(spliced(&doc, HEADER).is_none(), "two edited views diverge");
+        assert_eq!(touched(&doc, HEADER), Some(vec![0, 1]));
+    }
+}
+
+#[test]
+fn an_aliased_header_splices_from_its_canonical_story() {
+    const HEADER: &str = "word/header1.xml";
+    let doc = seeded(&shared_header());
+    doc.delete_story("hf:rIdHeaderFirst").unwrap();
+    assert!(
+        spliced(&doc, HEADER).is_none(),
+        "a view is gone with no alias for it"
+    );
+    let aliases = json!([{
+        "isHeader": true,
+        "partPath": HEADER,
+        "relationshipIds": ["rIdHeader", "rIdHeaderFirst"],
+    }]);
+    doc.set_header_footer_aliases(&aliases.to_string()).unwrap();
+    type_at_end(&doc, "body", "Lower");
+    let part = spliced(&doc, HEADER).expect("an aliased header splices");
+    assert_eq!(part.stories, ["hf:rIdHeader"]);
+    assert!(part.changed.is_empty());
+    assert_eq!(touched(&doc, HEADER), None);
+
+    let header = key_of(&doc, "hf:rIdHeader", "Header");
+    let at = doc.paragraph_mark_position(&header).unwrap();
+    doc.split_paragraph(&ctx(), Position::new("hf:rIdHeader", at.index - 2), None)
+        .unwrap();
+    let part = spliced(&doc, HEADER).expect("an edited aliased header splices");
+    assert_eq!(part.stories, ["hf:rIdHeader"]);
+    assert_eq!(part.changed, [0]);
+    assert_eq!(part.inserted, [SpliceAnchor::After(0)]);
+}
+
+const NOTES: &str = "word/notes/foot.xml";
+
+/// The fixture with its footnotes away from their usual path: two separators, then notes 1, 2
+/// (two paragraphs) and 7.
+fn noted() -> Vec<u8> {
+    noted_with(|_| {})
+}
+
+/// [`noted`] with some parts' XML rewritten.
+fn noted_with(edit: impl FnOnce(&mut Vec<(String, Vec<u8>)>)) -> Vec<u8> {
+    fixture_with(|parts| {
+        replace(
+            parts,
+            "word/_rels/document.xml.rels",
+            "Target=\"footnotes.xml\"",
+            "Target=\"notes/foot.xml\"",
+        );
+        replace(
+            parts,
+            "[Content_Types].xml",
+            "/word/footnotes.xml",
+            "/word/notes/foot.xml",
+        );
+        replace(
+            parts,
+            "word/document.xml",
+            "<w:footnoteReference w:id=\"1\"/></w:r>",
+            "<w:footnoteReference w:id=\"1\"/></w:r><w:r><w:footnoteReference w:id=\"2\"/></w:r><w:r><w:footnoteReference w:id=\"7\"/></w:r>",
+        );
+        replace(
+            parts,
+            "word/footnotes.xml",
+            "</w:footnotes>",
+            "<w:footnote w:id=\"2\"><w:p><w:r><w:t>First</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p></w:footnote><w:footnote w:id=\"7\"><w:p><w:r><w:t>Last</w:t></w:r></w:p></w:footnote></w:footnotes>",
+        );
+        let (path, _) = parts
+            .iter_mut()
+            .find(|(path, _)| path == "word/footnotes.xml")
+            .unwrap();
+        *path = NOTES.to_owned();
+        edit(parts);
+    })
+}
+
+/// A footnotes part at the usual path that no relationship names.
+fn add_unrelated_notes(parts: &mut Vec<(String, Vec<u8>)>) {
+    let notes = text(&fixture_parts(), "word/footnotes.xml");
+    parts.push(("word/footnotes.xml".to_owned(), notes.into_bytes()));
+}
+
+/// The ordinals of the source paragraphs `doc` indexes in the package's note parts, by part.
+fn note_sources(doc: &EditingDoc) -> Vec<(String, u32)> {
+    doc.paragraph_identities()
+        .paragraphs
+        .into_iter()
+        .filter_map(|identity| identity.source)
+        .filter(|source| source.part_uri.contains("foot"))
+        .map(|source| (source.part_uri, source.paragraph_ordinal))
+        .collect()
+}
+
+#[test]
+fn notes_the_parser_left_unread_are_not_indexed() {
+    let bytes = noted_with(|parts| {
+        replace(parts, NOTES, "Last", &"x".repeat(32_768));
+        add_unrelated_notes(parts);
+    });
+    let limits = docx_parse::ParseLimits {
+        max_xml_text_bytes: 16_384,
+        ..docx_parse::ParseLimits::default()
+    };
+    let doc = EditingDoc::new(41);
+    seed_from_docx_with_generation_and_limits(&doc, &bytes, "unread", &limits).unwrap();
+    assert!(doc.story_len("fn:1").is_err());
+    assert!(note_sources(&doc).is_empty());
+}
+
+#[test]
+fn notes_read_within_raised_limits_keep_their_part() {
+    let attributes: String = (0..1_100).map(|at| format!(" a{at}=\"\"")).collect();
+    let bytes = noted_with(|parts| {
+        replace(
+            parts,
+            "word/_rels/document.xml.rels",
+            "<Relationship Id=\"rIdHeader\"",
+            &format!("<Relationship{attributes} Id=\"rIdHeader\""),
+        );
+        add_unrelated_notes(parts);
+    });
+    let limits = docx_parse::ParseLimits {
+        max_attributes_per_element: 2_048,
+        ..docx_parse::ParseLimits::default()
+    };
+    let doc = EditingDoc::new(41);
+    seed_from_docx_with_generation_and_limits(&doc, &bytes, "raised", &limits).unwrap();
+    let part = spliced(&doc, NOTES).expect("the notes keep the part they were read from");
+    assert_eq!(part.stories, ["fn:1", "fn:2", "fn:7"]);
+    assert!(spliced(&doc, "word/footnotes.xml").is_none());
+}
+
+#[test]
+fn a_note_part_of_separators_alone_keeps_its_source() {
+    let doc = seeded(&noted_with(|parts| {
+        let (_, bytes) = parts.iter_mut().find(|(path, _)| path == NOTES).unwrap();
+        let xml = String::from_utf8(bytes.clone()).unwrap();
+        let (separators, _) = xml.split_once("<w:footnote w:id=\"1\">").unwrap();
+        *bytes = format!("{separators}</w:footnotes>").into_bytes();
+    }));
+    let uri = format!("/{NOTES}");
+    assert_eq!(note_sources(&doc), [(uri.clone(), 0), (uri, 1)]);
+    let kept = doc
+        .paragraph_save_plan()
+        .patched_parts
+        .into_iter()
+        .find(|(part, _)| part == NOTES);
+    assert_eq!(kept, Some((NOTES.to_owned(), Vec::new())));
+}
+
+#[test]
+fn edits_in_several_notes_splice_into_the_part_their_relationship_names() {
+    let doc = seeded(&noted());
+    let typed = type_at_end(&doc, "fn:1", "Note");
+    let first = key_of(&doc, "fn:2", "First");
+    doc.merge_paragraphs(&ctx(), &first, MergeDirection::Forward)
+        .unwrap();
+    let last = key_of(&doc, "fn:7", "Last");
+    let at = doc.paragraph_mark_position(&last).unwrap();
+    doc.split_paragraph(&ctx(), Position::new("fn:7", at.index - 2), None)
+        .unwrap();
+
+    let part = spliced(&doc, NOTES).expect("the edited notes splice");
+    assert_eq!(part.stories, ["fn:1", "fn:2", "fn:7"]);
+    let ordinals: Vec<u32> = part
+        .paragraphs
+        .iter()
+        .map(|(ordinal, _)| *ordinal)
+        .collect();
+    assert_eq!(ordinals, [0, 1, 2, 3, 5], "separators keep their places");
+    for (key, ordinal) in [(typed, 2), (first, 3), (last, 5)] {
+        assert_eq!(ordinal_of(&part, &key), ordinal);
+    }
+    assert_eq!(part.changed, [2, 3, 5]);
+    assert_eq!(part.removed, [4]);
+    assert_eq!(part.inserted, [SpliceAnchor::After(5)]);
+}
+
+#[test]
+fn a_note_part_that_lost_a_whole_note_does_not_splice() {
+    let doc = seeded(&noted());
+    doc.delete_story("fn:2").unwrap();
+    assert!(spliced(&doc, NOTES).is_none());
+    assert_eq!(touched(&doc, NOTES), Some(vec![3, 4]));
 }
 
 fn ordinal_of(part: &SplicedPart, key: &str) -> u32 {

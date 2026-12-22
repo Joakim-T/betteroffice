@@ -1,12 +1,15 @@
 use std::collections::{BTreeSet, HashMap};
 
-use docx_parse::paragraph::{Paragraph, TrackedChangeInfo};
-use yrs::Any;
+use docx_parse::inline::{InlineNode, Run, RunContent};
+use docx_parse::paragraph::{Paragraph, ParagraphContent, TrackedChangeInfo};
+use yrs::{Any, Map, ReadTxn};
 
 use super::{
-    Lowered, ProjectionContext, ProjectionError, ProjectionFamily, ProjectionHooks, StoryPosition,
+    Lowered, LoweringInput, ProjectionContext, ProjectionError, ProjectionFamily, ProjectionHooks,
+    StoryPosition, attr_string, runs,
 };
 use crate::save::revision_ids::{SaveRevisionIds, js_space};
+use crate::seed::SourceMetadata;
 use crate::{ParagraphProperties, SegmentContent, StorySegment};
 
 pub(super) struct Hooks;
@@ -15,6 +18,40 @@ pub(super) const MARKS: &[&str] = &["ins", "del", "rPrChange"];
 #[derive(Default)]
 pub(super) struct StoryData {
     raw_mark_offsets: Vec<usize>,
+    /// The source runs holding a comment reference, by the bits of its id; read on first use.
+    references: Option<HashMap<u64, Run>>,
+}
+
+/// The reference runs directly in the paragraphs of `context`'s source.
+fn source_references(context: &ProjectionContext<'_, '_>) -> HashMap<u64, Run> {
+    let mut references = HashMap::new();
+    for content in context
+        .source
+        .paragraphs
+        .values()
+        .flat_map(|paragraph| &paragraph.content)
+    {
+        let ParagraphContent::Inline(InlineNode::Run(run)) = content else {
+            continue;
+        };
+        for item in &run.content {
+            if let RunContent::CommentReference { id: Some(id) } = item {
+                references.entry(id.to_bits()).or_insert_with(|| Run {
+                    content: vec![item.clone()],
+                    ..run.clone()
+                });
+            }
+        }
+    }
+    references
+}
+
+/// Whether the session or its source holds a comment, so that a save checks where every
+/// reference goes.
+pub(super) fn holds_comments(txn: &impl ReadTxn, source: Option<&SourceMetadata>) -> bool {
+    txn.get_map(crate::COMMENTS)
+        .is_some_and(|comments| comments.len(txn) > 0)
+        || source.is_some_and(|source| !source.read().comments.is_empty())
 }
 
 impl ProjectionHooks for Hooks {
@@ -40,6 +77,37 @@ impl ProjectionHooks for Hooks {
                 .defer(self.family(), "revisions", story.id, None);
         }
         Ok(())
+    }
+
+    /// A native save writes a comment's reference with its source run, wherever it moved to. A
+    /// selective one, which names its root stories, does not check references and defers them.
+    fn lower(
+        &self,
+        context: &mut ProjectionContext<'_, '_>,
+        story: &mut StoryPosition<'_>,
+        input: LoweringInput<'_>,
+    ) -> Result<Lowered, ProjectionError> {
+        if !context.native_save
+            || context.input.root_stories.is_some()
+            || story.id != "body"
+            || attr_string(input.payload, "modelKind") != Some("commentReference")
+            || !context.holds_comments
+        {
+            return Ok(Lowered::Deferred);
+        }
+        let Some(Any::Number(id)) = input.payload.get("commentId") else {
+            return Ok(Lowered::Deferred);
+        };
+        let references = story
+            .state
+            .markers
+            .references
+            .get_or_insert_with(|| source_references(context));
+        Ok(references
+            .get(&id.to_bits())
+            .map_or(Lowered::Deferred, |run| {
+                Lowered::Inline(vec![runs::inline(run.clone())])
+            }))
     }
 
     fn wrap(
@@ -267,7 +335,7 @@ fn parse_radix_number(digits: &str, radix: u32) -> Option<f64> {
     number.is_finite().then_some(number)
 }
 
-fn fnv53(text: &str) -> u64 {
+pub(super) fn fnv53(text: &str) -> u64 {
     let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });

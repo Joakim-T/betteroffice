@@ -9,6 +9,9 @@ use crate::xml::{ParseBudget, ParseError, ParseLimits, parse_xml};
 
 pub type RelationshipMap = IndexMap<String, Relationship>;
 
+pub(crate) const USUAL_FOOTNOTES_PART: &str = "word/footnotes.xml";
+pub(crate) const USUAL_ENDNOTES_PART: &str = "word/endnotes.xml";
+
 pub mod relationship_types {
     pub const IMAGE: &str =
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
@@ -187,6 +190,75 @@ pub fn office_document_path(
         )));
     }
     Ok(target)
+}
+
+/// The footnotes or endnotes part the main document's `relationships` name, else the one at its
+/// usual path. `None` when they name no part of the package, or several: the usual path is not
+/// read in its place.
+pub fn note_part_path<'a, 'r>(
+    parts: &'a [(String, Vec<u8>)],
+    document_path: &str,
+    relationships: impl IntoIterator<Item = &'r Relationship>,
+    footnotes: bool,
+) -> Option<&'a str> {
+    package_part_path(
+        parts,
+        &note_target_path(document_path, relationships, footnotes)?,
+    )
+}
+
+/// The path [`note_part_path`] looks for, whether or not the package holds it.
+pub(crate) fn note_target_path<'r>(
+    document_path: &str,
+    relationships: impl IntoIterator<Item = &'r Relationship>,
+    footnotes: bool,
+) -> Option<String> {
+    let (transitional, strict, usual) = if footnotes {
+        (
+            relationship_types::FOOTNOTES,
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/footnotes",
+            USUAL_FOOTNOTES_PART,
+        )
+    } else {
+        (
+            relationship_types::ENDNOTES,
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/endnotes",
+            USUAL_ENDNOTES_PART,
+        )
+    };
+    let mut named: Option<String> = None;
+    for relationship in relationships {
+        let kind = relationship.relationship_type.as_str();
+        if kind != transitional && kind != strict {
+            continue;
+        }
+        let Ok(RelationshipTarget::Internal(path)) =
+            resolve_relationship_target(document_path, relationship)
+        else {
+            return None;
+        };
+        if named
+            .as_ref()
+            .is_some_and(|named| !named.eq_ignore_ascii_case(&path))
+        {
+            return None;
+        }
+        named = Some(path);
+    }
+    Some(named.unwrap_or_else(|| usual.to_owned()))
+}
+
+/// The path of the part at `path`, which part names match in any ASCII case.
+pub(crate) fn package_part_path<'a>(parts: &'a [(String, Vec<u8>)], path: &str) -> Option<&'a str> {
+    parts
+        .iter()
+        .find(|(candidate, _)| candidate == path)
+        .or_else(|| {
+            parts
+                .iter()
+                .find(|(candidate, _)| candidate.eq_ignore_ascii_case(path))
+        })
+        .map(|(candidate, _)| candidate.as_str())
 }
 
 pub(crate) fn relationship_part_path(part: &str) -> String {

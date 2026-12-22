@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use docx_edit::save::session::{SessionSaveError, SessionSaveOptions, Unsupported};
+use docx_edit::save::session::SessionSaveOptions;
 use docx_edit::session::{EditSessionCore, Host};
 use docx_edit::{EngineSession, seed_from_docx};
 use docx_parse::namespaces::W;
@@ -265,11 +265,13 @@ fn setting_style_language_preserves_every_page_start() {
             .unwrap()
     );
     assert_eq!(pages(&session, &bytes), before);
-    assert!(matches!(
-        session.save_docx(&SessionSaveOptions::default()),
-        Err(SessionSaveError::Unsupported(Unsupported::StyleLanguages))
-    ));
+    let native = session.save_docx(&SessionSaveOptions::default()).unwrap();
+    assert_eq!(native.report.changed_parts, ["word/styles.xml"]);
     let saved = save_language(&session, &bytes);
+    assert_eq!(
+        ooxml_opc::unzip_parts(&native.bytes).unwrap(),
+        ooxml_opc::unzip_parts(&saved).unwrap()
+    );
     let defaults = &package(&saved)["styles"]["docDefaults"];
     assert_eq!(defaults["rPr"]["language"]["latin"], "de-DE");
     assert_eq!(pages(&open(&saved), &saved), before);

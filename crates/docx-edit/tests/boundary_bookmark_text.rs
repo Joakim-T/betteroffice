@@ -1,5 +1,7 @@
 use docx_edit::projection::ProjectionFamily;
 use docx_edit::save::session::{SessionSaveError, SessionSaveOptions, Unsupported};
+use docx_edit::session::recovery::RecoveryInput;
+use docx_edit::session::{EditSessionCore, Host};
 use docx_edit::{
     EditCtx, EditingDoc, FormatPolicy, ListKind, Position, StoryRange, seed_from_docx,
 };
@@ -7,6 +9,7 @@ use docx_parse::serializer::escape_xml;
 use docx_parse::xml::{ParseBudget, ParseLimits, XmlNode, parse_xml, reads_as_written};
 use docx_parse::{S13SourceParagraph, S13SourceParagraphs};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use yrs::Any;
 
 #[allow(dead_code)]
@@ -231,7 +234,10 @@ fn pending_peer_text_excludes_a_bookmark_save() {
         .unwrap();
     assert!(doc.holds_pending_update());
     assert_eq!(doc.paragraphs("body").unwrap()[1].text, "Other");
-    refused(doc.save_docx().unwrap_err(), 0);
+    assert!(matches!(
+        doc.save_docx(),
+        Err(SessionSaveError::PendingUpdate)
+    ));
 
     doc.apply_update_v1(&first).unwrap();
     assert!(!doc.holds_pending_update());
@@ -309,7 +315,7 @@ fn bookmark_save_refuses_new_comments() {
         Any::from("Note"),
     )
     .unwrap();
-    unsupported(&doc, Unsupported::Comments);
+    refused(doc.save_docx().unwrap_err(), 0);
 }
 
 #[test]
@@ -369,9 +375,13 @@ fn bookmark_save_refuses_style_languages() {
 #[test]
 fn bookmark_save_refuses_created_lists() {
     let doc = edited("");
-    doc.ensure_list_definition(&ctx(), "body", ID, ListKind::Bullet)
+    let attrs = doc
+        .ensure_list_definition(&ctx(), "body", ID, ListKind::Bullet)
         .unwrap();
-    unsupported(&doc, Unsupported::CreatedLists);
+    for (key, value) in attrs {
+        doc.set_paragraph_attr(ID, key, value).unwrap();
+    }
+    refused(doc.save_docx().unwrap_err(), 0);
 }
 
 #[test]
@@ -414,6 +424,51 @@ fn bookmark_save_refuses_removing_a_section() {
     doc.apply_raw_ops("body", vec![RawOp::Delete { index: 4, len: 2 }], &ctx())
         .unwrap();
     unsupported(&doc, Unsupported::Sections);
+}
+
+#[test]
+fn a_recovered_session_refuses_bookmark_text_and_saves_later_typing() {
+    const OTHER: &str = "1A000002";
+    let source = bookmarked(&para(OTHER, &run("Other")));
+    let opening = EditSessionCore::prepare_recovery(&source, "draft").unwrap();
+    let restore = |client| {
+        let host = Host::new(Arc::new(|| 0), Arc::new(|| 7), Arc::new(|| 0.0));
+        let input = RecoveryInput {
+            generation: "draft",
+            source: source.clone(),
+            seed: &opening.seed,
+            record: &opening.record,
+            checkpoint: None,
+            tail: &[],
+            end: opening.head,
+        };
+        EditSessionCore::restore(client, host, input).unwrap()
+    };
+    let typed = |client, ids: &[&str]| {
+        let peer = restore(client);
+        let before = peer.encode_state_vector();
+        for id in ids {
+            peer.insert_text("body", id, 1, "X", None, None).unwrap();
+        }
+        peer.encode_diff(&before).unwrap()
+    };
+    let options = SessionSaveOptions::default();
+    for update in [typed(1002, &[ID]), typed(1003, &[ID, OTHER])] {
+        let owner = restore(1001);
+        owner.check_save(&options).unwrap();
+        owner.apply_update(&update).unwrap();
+        refused(owner.check_save(&options).unwrap_err(), 0);
+        refused(owner.save_docx(&options).unwrap_err(), 0);
+    }
+
+    let owner = restore(1001);
+    owner.apply_update(&typed(1004, &[OTHER])).unwrap();
+    owner.check_save(&options).unwrap();
+    let saved = owner.save_docx(&options).unwrap();
+    assert_eq!(
+        xml(&saved.bytes),
+        xml(&source).replace(">Other<", ">OXther<")
+    );
 }
 
 #[test]

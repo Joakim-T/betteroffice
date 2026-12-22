@@ -11,6 +11,7 @@ use yrs::types::{DeepObservable, Event, PathSegment};
 use yrs::{Assoc, ID, IndexScope, ReadTxn, StickyIndex, Text, Transact};
 
 use super::{Anchor, BreakType, Revision, StoryKind};
+use crate::comment_seed::body_blocks;
 use crate::control_source::{
     ControlSafety, ControlScan, SourceControl, classify_controls, may_hold_controls, safety_key,
     scan_controls,
@@ -51,8 +52,11 @@ pub(crate) struct SourceComment {
     #[serde(deserialize_with = "crate::peer_bootstrap::required_option")]
     pub parent_id: Option<String>,
     pub done: bool,
-    /// The comment body as parsed blocks.
+    /// The comment body as parsed blocks, theme fonts resolved.
     pub body: Vec<Value>,
+    /// The body as parsed and seeded, when resolving fonts changed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_body: Option<Vec<Value>>,
 }
 
 /// An internal part or external target a relationship names.
@@ -358,40 +362,91 @@ pub(crate) struct RawSource {
 /// relationship parts. Part names match ignoring ASCII case, as the parser matches them.
 pub(crate) struct SourceParts {
     pub document: String,
+    pub notes: NoteParts,
     pub parts: Vec<(String, Vec<u8>)>,
     pub(crate) scanned_depth: Option<usize>,
 }
 
+/// The package paths of the parts notes are read from; `None` for one the package lacks.
+#[derive(Clone)]
+pub(crate) struct NoteParts {
+    pub footnotes: Option<String>,
+    pub endnotes: Option<String>,
+}
+
+impl Default for NoteParts {
+    fn default() -> Self {
+        Self {
+            footnotes: Some(FOOTNOTES_PART.to_owned()),
+            endnotes: Some(ENDNOTES_PART.to_owned()),
+        }
+    }
+}
+
+impl NoteParts {
+    fn paths(&self) -> impl Iterator<Item = &String> {
+        self.footnotes.iter().chain(&self.endnotes)
+    }
+}
+
 impl SourceParts {
-    pub(crate) fn new(parts: Vec<(String, Vec<u8>)>) -> Self {
-        let limits = docx_parse::ParseLimits::default();
-        let mut budget = docx_parse::ParseBudget::new(&limits);
+    /// The parts `envelope` was read from: `parts` are its package's, and `limits` those it was
+    /// parsed within.
+    pub(crate) fn for_envelope(
+        parts: Vec<(String, Vec<u8>)>,
+        envelope: &docx_parse::S9WireEnvelope,
+        limits: &docx_parse::ParseLimits,
+    ) -> Self {
+        let mut budget = docx_parse::ParseBudget::new(limits);
         let document = docx_parse::relationships::office_document_path(&parts, &mut budget)
             .unwrap_or_else(|_| DOCUMENT_PART.to_owned());
-        let mut stories = vec![document.clone()];
-        stories.extend(NOTE_COMMENT_STORY_PARTS.map(str::to_owned));
-        let rels = relationship_part(&document);
-        if let Some((path, bytes)) = parts
-            .iter()
-            .find(|(path, _)| path.eq_ignore_ascii_case(&rels))
-            && let Ok(relationships) =
-                docx_parse::relationships::parse_relationships(bytes, path, &mut budget)
-        {
-            use docx_parse::relationships::relationship_types::{FOOTER, HEADER};
-            stories.extend(
-                relationships
-                    .values()
-                    .filter(|relationship| {
-                        matches!(relationship.relationship_type.as_str(), HEADER | FOOTER)
-                    })
-                    .filter_map(|relationship| {
-                        match docx_parse::resolve_relationship_target(&document, relationship) {
-                            Ok(docx_parse::RelationshipTarget::Internal(part)) => Some(part),
-                            _ => None,
-                        }
-                    }),
-            );
-        }
+        let package = &envelope.document.package;
+        let holds = |notes: [&Option<Vec<docx_parse::Note>>; 2]| {
+            notes.into_iter().flatten().any(|notes| !notes.is_empty())
+        };
+        Self::related(
+            parts,
+            document,
+            &package.relationship_entries,
+            holds([&package.footnotes, &package.footnote_separators]),
+            holds([&package.endnotes, &package.endnote_separators]),
+        )
+    }
+
+    /// `footnotes` and `endnotes` are whether the parser read any. It reads none from a part away
+    /// from its usual path that it cannot read, so such a part is left out.
+    fn related(
+        parts: Vec<(String, Vec<u8>)>,
+        document: String,
+        relationships: &[(String, docx_parse::Relationship)],
+        footnotes: bool,
+        endnotes: bool,
+    ) -> Self {
+        let relationships = || relationships.iter().map(|(_, relationship)| relationship);
+        let note_part = |is_footnotes, usual: &str, read: bool| {
+            docx_parse::note_part_path(&parts, &document, relationships(), is_footnotes)
+                .filter(|path| read || path.eq_ignore_ascii_case(usual))
+                .map(str::to_owned)
+        };
+        let notes = NoteParts {
+            footnotes: note_part(true, FOOTNOTES_PART, footnotes),
+            endnotes: note_part(false, ENDNOTES_PART, endnotes),
+        };
+        let mut stories = vec![document.clone(), COMMENTS_PART.to_owned()];
+        stories.extend(notes.paths().cloned());
+        use docx_parse::relationships::relationship_types::{FOOTER, HEADER};
+        stories.extend(
+            relationships()
+                .filter(|relationship| {
+                    matches!(relationship.relationship_type.as_str(), HEADER | FOOTER)
+                })
+                .filter_map(|relationship| {
+                    match docx_parse::resolve_relationship_target(&document, relationship) {
+                        Ok(docx_parse::RelationshipTarget::Internal(part)) => Some(part),
+                        _ => None,
+                    }
+                }),
+        );
         let kept: HashSet<String> = stories
             .iter()
             .flat_map(|part| {
@@ -407,6 +462,7 @@ impl SourceParts {
             .collect();
         Self {
             document,
+            notes,
             parts,
             scanned_depth: None,
         }
@@ -575,8 +631,6 @@ pub(crate) const DOCUMENT_PART: &str = "word/document.xml";
 pub(crate) const FOOTNOTES_PART: &str = "word/footnotes.xml";
 pub(crate) const ENDNOTES_PART: &str = "word/endnotes.xml";
 pub(crate) const COMMENTS_PART: &str = "word/comments.xml";
-pub(crate) const NOTE_COMMENT_STORY_PARTS: [&str; 3] =
-    [FOOTNOTES_PART, ENDNOTES_PART, COMMENTS_PART];
 
 fn field<'a>(value: Option<&'a Value>, key: &str) -> Option<&'a Value> {
     value.and_then(|value| value.get(key))
@@ -586,7 +640,7 @@ fn array(value: Option<&Value>) -> &[Value] {
     value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
-fn text(value: Option<&Value>) -> Option<String> {
+pub(crate) fn text(value: Option<&Value>) -> Option<String> {
     match value? {
         Value::String(value) if !value.is_empty() => Some(value.clone()),
         Value::Number(number) => Some(number_text(number)),
@@ -685,10 +739,22 @@ impl ReadSource {
         Ok(())
     }
 
+    /// Keeps each body of `comments`, as parsed, that differs from the one read.
+    pub(crate) fn retain_seed_bodies(&mut self, comments: &[Value]) {
+        let parsed = comments
+            .iter()
+            .filter(|comment| text(comment.get("id")).is_some());
+        for (read, parsed) in self.comments.iter_mut().zip(parsed) {
+            let body = body_blocks(parsed);
+            read.seed_body = (read.body != body).then(|| body.to_vec());
+        }
+    }
+
     /// Reads the parts of `package` (the parsed package as JSON) the export needs.
     pub(crate) fn from_package(
         package: &Value,
         document_part: &str,
+        notes: &NoteParts,
         warnings: Vec<String>,
     ) -> Self {
         let package = Some(package);
@@ -726,8 +792,8 @@ impl ReadSource {
             }
         }
         for (key, prefix, kind, part) in [
-            ("footnotes", "fn", StoryKind::Footnote, FOOTNOTES_PART),
-            ("endnotes", "en", StoryKind::Endnote, ENDNOTES_PART),
+            ("footnotes", "fn", StoryKind::Footnote, &notes.footnotes),
+            ("endnotes", "en", StoryKind::Endnote, &notes.endnotes),
         ] {
             for note in array(field(package, key)) {
                 let Some(id) = text(note.get("id")) else {
@@ -739,7 +805,7 @@ impl ReadSource {
                 stories.push(SourceStory {
                     story: format!("{prefix}:{id}"),
                     kind,
-                    part: Some(part.to_owned()),
+                    part: part.clone(),
                     note_id: Some(id),
                 });
             }
@@ -747,18 +813,14 @@ impl ReadSource {
         let comments = array(field(field(package, "document"), "comments"))
             .iter()
             .filter_map(|comment| {
-                let blocks = array(comment.get("blockContent"));
                 Some(SourceComment {
                     id: text(comment.get("id"))?,
                     author: text(comment.get("author")),
                     date: text(comment.get("date")),
                     parent_id: text(comment.get("parentId")),
                     done: comment.get("done") == Some(&Value::Bool(true)),
-                    body: if blocks.is_empty() {
-                        array(comment.get("content")).to_vec()
-                    } else {
-                        blocks.to_vec()
-                    },
+                    body: body_blocks(comment).to_vec(),
+                    seed_body: None,
                 })
             })
             .collect();
@@ -829,19 +891,35 @@ impl ReadSource {
         self.stories.get(*self.story_index.get(story)?)
     }
 
+    /// The part notes of `kind` belong to.
+    pub(crate) fn note_part(&self, kind: StoryKind) -> String {
+        self.stories
+            .iter()
+            .find(|story| story.kind == kind)
+            .and_then(|story| story.part.clone())
+            .unwrap_or_else(|| {
+                let usual = match kind {
+                    StoryKind::Endnote => ENDNOTES_PART,
+                    _ => FOOTNOTES_PART,
+                };
+                usual.to_owned()
+            })
+    }
+
     /// The part a story of the session belongs to.
     pub(crate) fn story_part(&self, story: &str) -> Option<String> {
         let root = story_root(story);
+        let part = || self.story(root).and_then(|story| story.part.clone());
         if root == "body" {
             Some(self.document_part.clone())
         } else if root.starts_with("fn:") {
-            Some(FOOTNOTES_PART.to_owned())
+            part().or_else(|| Some(self.note_part(StoryKind::Footnote)))
         } else if root.starts_with("en:") {
-            Some(ENDNOTES_PART.to_owned())
+            part().or_else(|| Some(self.note_part(StoryKind::Endnote)))
         } else if root.starts_with("comment:") {
             Some(COMMENTS_PART.to_owned())
         } else {
-            self.story(root).and_then(|story| story.part.clone())
+            part()
         }
     }
 
@@ -1035,7 +1113,7 @@ impl ReadSource {
         }
         let story_parts = self.story_parts();
         let mut reconciled = story_parts.clone();
-        reconciled.extend([FOOTNOTES_PART, ENDNOTES_PART].map(str::to_owned));
+        reconciled.extend(parts.notes.paths().cloned());
         for part in &reconciled {
             if parts
                 .part(part)
@@ -1244,7 +1322,8 @@ impl ReadSource {
             .iter()
             .filter_map(|story| story.part.clone())
             .collect();
-        owners.extend([FOOTNOTES_PART, ENDNOTES_PART, COMMENTS_PART].map(str::to_owned));
+        owners.push(COMMENTS_PART.to_owned());
+        owners.extend(parts.notes.paths().cloned());
         let limits = docx_parse::ParseLimits::default();
         for part in owners {
             if self.relationships.contains_key(&part) || parts.part(&part).is_none() {
@@ -1336,7 +1415,13 @@ mod tests {
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{}<w:p/></w:body></w:document>"#,
             foreign.repeat(blocks)
         );
-        let parts = SourceParts::new(vec![(DOCUMENT_PART.to_owned(), xml.into_bytes())]);
+        let parts = SourceParts::related(
+            vec![(DOCUMENT_PART.to_owned(), xml.into_bytes())],
+            DOCUMENT_PART.to_owned(),
+            &[],
+            false,
+            false,
+        );
         let parsed = parse_part(&parts, DOCUMENT_PART).unwrap();
         let body = parsed
             .document

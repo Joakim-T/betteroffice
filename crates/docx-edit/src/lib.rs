@@ -75,6 +75,7 @@ use crate::sticky_positions::{sticky_index, sticky_offset};
 mod batch;
 mod checkpoint;
 mod comment_references;
+mod comment_seed;
 pub mod compare;
 pub mod content_controls;
 mod control_source;
@@ -1024,6 +1025,10 @@ pub struct EditingDoc {
     pub(crate) package_depth: Cell<usize>,
     client_id: u64,
     joined_seed_clients: OnceCell<BTreeSet<u64>>,
+    /// Clocks no remote update may pass; see [`EditingDoc::check_frozen_clocks`].
+    frozen_clocks: OnceCell<BTreeMap<u64, u32>>,
+    published_comments: Mutex<identity::PublishedComments>,
+    published_revisions: Mutex<identity::PublishedRevisions>,
     ids: session_ids::SessionIds,
     checkpoint_ids: Mutex<std::collections::BTreeMap<u64, Arc<session_ids::SessionIds>>>,
     saved_revision_ids: Mutex<Option<(DocumentVersion, BTreeMap<u32, String>)>>,
@@ -1173,6 +1178,9 @@ impl EditingDoc {
             package_depth: Cell::new(0),
             client_id,
             joined_seed_clients: OnceCell::new(),
+            frozen_clocks: OnceCell::new(),
+            published_comments: Mutex::default(),
+            published_revisions: Mutex::default(),
             ids: session_ids::SessionIds::new(client_id),
             checkpoint_ids: Mutex::default(),
             saved_revision_ids: Mutex::default(),
@@ -1338,6 +1346,11 @@ impl EditingDoc {
         };
         let read = source.read();
         let txn = self.doc.transact();
+        if comment_seed::metadata_seeded(&txn) {
+            drop(txn);
+            read.comment_writes.replace(self.changed_comment_metadata());
+            return;
+        }
         if let Some(comments) = txn.get_map(COMMENTS) {
             for source_comment in &read.comments {
                 let Some(comment) = comments
@@ -2673,7 +2686,9 @@ impl EditingDoc {
                 self.own_clock(),
             )?;
         }
-        decode_peer_update_v1(bytes)
+        let update = decode_peer_update_v1(bytes)?;
+        comment_seed::check_update(self.client_id, bytes)?;
+        Ok(update)
     }
 
     /// Applies a peer's update, refusing one over [`MAX_UPDATE_BYTES`].
@@ -2696,6 +2711,7 @@ impl EditingDoc {
     pub(crate) fn load_state_v1(&self, bytes: &[u8]) -> EditResult<()> {
         let update = Update::decode_v1(bytes)
             .map_err(|error| EditError::InvalidUpdate(error.to_string()))?;
+        comment_seed::check_update(self.client_id, bytes)?;
         self.save_story_states.lock().unwrap().clear();
         self.clear_edit_provenance();
         self.integrate_updates_inner(vec![update], UpdateOrigin::Remote)
@@ -2718,6 +2734,9 @@ impl EditingDoc {
         updates: Vec<Update>,
         origin: UpdateOrigin,
     ) -> EditResult<()> {
+        if matches!(origin, UpdateOrigin::Remote) {
+            self.check_frozen_clocks(&updates)?;
+        }
         let _host_edit = matches!(origin, UpdateOrigin::Host)
             .then(|| batch::HostEditGuard::new(&self.host_edit_depth));
         let watch = identity::IdentityWatch::new(self.yrs_doc());
@@ -2804,6 +2823,8 @@ impl EditingDoc {
         fork.apply_verbatim_v1(state)?;
         self.invalidate_fork_provenance(&fork);
         fork.ids.adopt(&self.ids);
+        fork.set_published_comments(self.published_comments());
+        fork.set_published_revisions(self.published_revisions());
         if let Some(index) = self.source_index() {
             fork.retain_source(identity::SourcePackage::Ready(index));
         }

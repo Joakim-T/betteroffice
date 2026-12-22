@@ -13,6 +13,7 @@ name = "_betteroffice_docx"
 crate-type = ["cdylib"]
 
 [dependencies]
+docx-edit = { package = "betteroffice-docx-edit", path = "../../crates/docx-edit" }
 docx-layout = { package = "betteroffice-docx-layout", path = "../../crates/docx-layout", features = ["pdf"] }
 docx-parse = { package = "betteroffice-docx-parse", path = "../../crates/docx-parse" }
 betteroffice-docx = { path = "../../crates/betteroffice-docx", default-features = false, features = ["fonts", "pdf", "raster"] }

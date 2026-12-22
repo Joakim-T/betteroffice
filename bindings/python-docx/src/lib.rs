@@ -22,6 +22,8 @@ use betteroffice_docx::{
     Table, get_paragraph_text,
 };
 
+mod session;
+
 const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
 
 /// The engine builds and discards an editing document per call, so one client
@@ -1930,6 +1932,7 @@ fn _betteroffice_docx(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("LayoutError", py.get_type::<LayoutError>())?;
     module.add("RenderError", py.get_type::<RenderError>())?;
     module.add("ExportError", py.get_type::<ExportError>())?;
+    session::register(module)?;
     module.add_function(wrap_pyfunction!(render_docx_markdown, module)?)?;
     module.add("MAX_PIXMAP_DIM", betteroffice_docx::MAX_PIXMAP_DIM)?;
     module.add("MAX_PIXMAP_PIXELS", betteroffice_docx::MAX_PIXMAP_PIXELS)?;

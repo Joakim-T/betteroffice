@@ -55,7 +55,7 @@ import { DirtyProjectionStories } from './dirtyProjectionStories';
 import { resolveHostJsonCommentMedia } from './hostMedia';
 import { editSessionUpdateEvents } from './updateEvents';
 import { createEditSession, preloadEditWasm, setEditWasmHeapLimit } from './wasm/index';
-import { decodeDocxHostJson, forgetMaterializedSource, seedDocxCommentMetadata, wrapOpenedEditSession, wrapSession } from './yrsSessionFacade';
+import { decodeDocxHostJson, forgetMaterializedSource, wrapOpenedEditSession, wrapSession } from './yrsSessionFacade';
 import { documentToYrs } from './documentToYrs';
 import { residentSvgSources, tokenizeResidentDocument } from './residentSource';
 import { partMetadata, withPartMetadata, readPartGeometry, type ResidentPartMetadata, type ResidentPartGeometry } from './residentParts';
@@ -1107,14 +1107,12 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
     },
     openDocx: (bytes, digest, generation, seedStories = true) => {
       commentAliases.clear();
-      commentsInitialized = false;
-      commentsImported = seedStories;
+      commentsInitialized = seedStories;
+      commentsImported = false;
       geometryStories.clear();
       projectionStories.clear();
       forgetMaterializedSource(session);
       const opened = session.open_docx(bytes, seedStories, generation, digest);
-      const host = decodeDocxHostJson(opened, bytes).document;
-      if (seedStories) seedDocxCommentMetadata(session, host.package.document.comments);
       const json = resolveHostJsonCommentMedia(
         opened,
         (token) => (token.startsWith('media:') ? (session.media_data_url(token) ?? null) : null)
@@ -1129,7 +1127,7 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
     openDocxPreview: (bytes, blocks, paragraphBudget) => {
       commentAliases.clear();
       commentsInitialized = false;
-      commentsImported = true;
+      commentsImported = false;
       geometryStories.clear();
       projectionStories.clear();
       forgetMaterializedSource(session);

@@ -13,7 +13,9 @@
 //! [`PARAGRAPH_IDS`] map and published once a save wrote them; a claim keeps
 //! its ID reserved after the paragraph is deleted. Source paragraphs outside
 //! the stories (separators, comments, retained XML) take IDs by occurrence in
-//! [`SOURCE_PARAGRAPH_IDS`]. Duplicates are repaired by ownership: source and
+//! [`SOURCE_PARAGRAPH_IDS`]. A saved comment's claim, owned by `comment:{id}`,
+//! also carries its other Word ids, and a saved suggestion's claim `revision:{id}`
+//! its Word revision id. Duplicates are repaired by ownership: source and
 //! published claims keep their IDs over unpublished ones and copies, and only
 //! an explicit persistence repairs duplicated source IDs.
 
@@ -386,6 +388,9 @@ pub struct ParagraphSavePlan {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SplicedPart {
     pub part: String,
+    /// The live root stories the part is written from, in part order: one of them for a header or
+    /// footer that several relationships show, every surviving note for a note part.
+    pub stories: Vec<String>,
     /// Lowercase hex SHA-256 of the source part.
     pub sha256: String,
     /// `(ordinal, session key)` of every paragraph seeded from the part that the stories hold.
@@ -533,6 +538,8 @@ pub(crate) struct SourceIndex {
     #[serde(skip)]
     mirror_margins: OnceLock<bool>,
     #[serde(skip)]
+    comment_evidence: OnceLock<crate::save::comments::CommentEvidence>,
+    #[serde(skip)]
     run_size_sources: Mutex<BTreeMap<String, Option<Arc<ParagraphSizes>>>>,
     #[serde(skip)]
     run_size_paragraphs: Mutex<BTreeMap<usize, BTreeMap<u32, docx_parse::xml::XmlElement>>>,
@@ -555,6 +562,22 @@ struct SeedStates {
 
 fn empty_package_bytes() -> PackageBytes {
     Vec::new().into()
+}
+
+/// The paragraph and run formatting the table style gives nested story `story`.
+pub(crate) fn cell_formatting(
+    metadata: Option<&crate::seed::SourceMetadata>,
+    source: Option<&SourceIndex>,
+    story: &str,
+) -> (Option<serde_json::Value>, Option<serde_json::Value>) {
+    let seeded = metadata
+        .map(crate::seed::SourceMetadata::patch_table_styles)
+        .filter(|styles| !styles.is_empty());
+    let styles = match seeded {
+        Some(styles) => styles.get(story),
+        None => source.and_then(|source| source.patch_table_styles().get(story)),
+    };
+    styles.cloned().unwrap_or_default()
 }
 
 impl SourceIndex {
@@ -625,8 +648,18 @@ impl SourceIndex {
     }
 
     pub(crate) fn group_picture_sources(&self) -> crate::bridge::GroupPictureSources {
+        let note_part = |kind: SourceStoryKind| {
+            let part = self.parts.iter().find(|part| part.kind == kind);
+            part.map(SourcePart::path)
+        };
         self.group_pictures
-            .get_or_init(|| crate::bridge::group_pictures::source_shapes(self.bytes(), &self.roots))
+            .get_or_init(|| {
+                crate::bridge::group_pictures::source_shapes(
+                    self.bytes(),
+                    &self.roots,
+                    [SourceStoryKind::Footnote, SourceStoryKind::Endnote].map(note_part),
+                )
+            })
             .clone()
     }
 
@@ -638,6 +671,11 @@ impl SourceIndex {
                 .and_then(crate::bridge::package_font_theme)
                 .unwrap_or_default()
         })
+    }
+
+    pub(crate) fn comment_evidence(&self) -> &crate::save::comments::CommentEvidence {
+        self.comment_evidence
+            .get_or_init(|| crate::save::comments::evidence(&self.bytes, &self.parse_limits))
     }
 
     pub(crate) fn mirror_margins(&self) -> bool {
@@ -902,6 +940,7 @@ impl SourceIndex {
             group_pictures: OnceLock::new(),
             render_theme: OnceLock::new(),
             mirror_margins: OnceLock::new(),
+            comment_evidence: OnceLock::new(),
             run_size_sources: Mutex::new(BTreeMap::new()),
             run_size_paragraphs: Mutex::new(BTreeMap::new()),
             run_size_seeded: OnceLock::new(),
@@ -973,6 +1012,34 @@ impl SourceIndex {
             .iter()
             .position(|view| view == key)?;
         Some(((part, ordinal), rank))
+    }
+
+    /// [`Self::view_of`], ranking the paragraphs of root story `view` first when one is given.
+    fn view_in(&self, key: &str, view: Option<&str>) -> Option<((usize, u32), usize)> {
+        let (occurrence, rank) = self.view_of(key)?;
+        let rank = match view {
+            Some(root) => usize::from(!self.is_seeded_in(key, root)),
+            None => rank,
+        };
+        Some((occurrence, rank))
+    }
+
+    fn is_seeded_in(&self, key: &str, root: &str) -> bool {
+        self.seeded.get(key).is_some_and(|seed| seed.root == root)
+    }
+
+    /// The session key a save writes the paragraph `ordinal` of `part` from.
+    fn written_key<'a>(
+        &self,
+        part: &'a SourcePart,
+        ordinal: u32,
+        view: Option<&str>,
+    ) -> Option<&'a String> {
+        let keys = part.backed.get(&ordinal)?;
+        match view {
+            Some(root) => keys.iter().find(|key| self.is_seeded_in(key, root)),
+            None => keys.first(),
+        }
     }
 
     /// Keeps, of the paragraphs that view one occurrence, the first-ranked.
@@ -1447,6 +1514,21 @@ fn story_states_in(
         }
     }
     states
+}
+
+/// [`story_states_in`], read past the cache unless every live paragraph has its own key, as
+/// `unique_keys` says.
+fn live_save_states(
+    doc: &EditingDoc,
+    txn: &Transaction<'_>,
+    unique_keys: bool,
+    seeded: Option<SaveSeeds<'_>>,
+) -> HashMap<String, Arc<StoryState>> {
+    if unique_keys {
+        return story_states_in(doc, txn, seeded);
+    }
+    doc.save_story_states.lock().unwrap().clear();
+    story_states_within(doc, txn, None).unwrap_or_default()
 }
 
 /// [`story_states_in`] within `budget` bytes, when given one, of media URLs
@@ -2613,6 +2695,271 @@ fn claims<T: ReadTxn>(txn: &T) -> HashMap<u32, Vec<Claim>> {
     claims
 }
 
+/// Starts the owner of a claim that holds a saved comment's Word identity.
+const COMMENT_OWNER: &str = "comment:";
+
+/// The Word identity a save gave a comment.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SavedComment {
+    /// The session's id for the comment.
+    pub(crate) key: String,
+    pub(crate) word_id: u32,
+    /// The Word paragraph ID its companion parts name it by.
+    pub(crate) para_id: String,
+    pub(crate) durable_id: Option<String>,
+}
+
+impl SavedComment {
+    pub(crate) fn owner(&self) -> String {
+        format!("{COMMENT_OWNER}{}", self.key)
+    }
+
+    /// Whether a comment saved with these ids kept the ones published for it.
+    pub(crate) fn is_held(&self, para_id: Option<&String>, durable_id: Option<&String>) -> bool {
+        para_id == Some(&self.para_id)
+            && (self.durable_id.is_none() || durable_id == self.durable_id.as_ref())
+    }
+
+    fn from_claim(para_id: &str, key: &str, value: &Out) -> Option<Self> {
+        let Out::Any(Any::Map(value)) = value else {
+            return None;
+        };
+        let word_id = claimed_word_id(value.get("commentId")?)?;
+        Some(Self {
+            key: key.to_owned(),
+            word_id,
+            para_id: format_paragraph_id(parse_paragraph_id(para_id)?),
+            durable_id: match value.get("durableId") {
+                Some(Any::String(id)) => Some(id.to_string()),
+                _ => None,
+            },
+        })
+    }
+
+    fn claim(&self, txn: &mut TransactionMut<'_>) {
+        let mut value = HashMap::from([
+            (
+                "origin".to_owned(),
+                Any::from(ParagraphIdOrigin::Persisted.as_str()),
+            ),
+            ("published".to_owned(), Any::Bool(true)),
+            ("commentId".to_owned(), Any::Number(f64::from(self.word_id))),
+        ]);
+        if let Some(id) = &self.durable_id {
+            value.insert("durableId".to_owned(), Any::from(id.as_str()));
+        }
+        txn.get_map(PARAGRAPH_IDS)
+            .expect("paragraph IDs root is declared by EditingDoc::new")
+            .insert(
+                txn,
+                format!("{}/{}", self.para_id, self.owner()),
+                Any::Map(Arc::new(value)),
+            );
+    }
+}
+
+/// The comment claims `txn` holds, whoever wrote them; `None` for one that names no identity.
+pub(crate) type CommentClaims = BTreeMap<String, Option<SavedComment>>;
+
+pub(crate) fn comment_claims<T: ReadTxn>(txn: &T) -> CommentClaims {
+    let Some(map) = txn.get_map(PARAGRAPH_IDS) else {
+        return CommentClaims::new();
+    };
+    map.iter(txn)
+        .filter_map(|(key, value)| {
+            let (id, owner) = key.split_once('/')?;
+            let comment = owner.strip_prefix(COMMENT_OWNER)?;
+            Some((
+                key.to_owned(),
+                SavedComment::from_claim(id, comment, &value),
+            ))
+        })
+        .collect()
+}
+
+/// Published comment identities by session id.
+pub(crate) type PublishedComments = BTreeMap<String, SavedComment>;
+
+fn claimed_word_id(value: &Any) -> Option<u32> {
+    match value {
+        Any::Number(id) if id.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(id) => {
+            Some(*id as u32)
+        }
+        Any::BigInt(id) => u32::try_from(*id).ok(),
+        _ => None,
+    }
+}
+
+/// Starts the claim that holds a saved suggestion's Word revision id.
+const REVISION_CLAIM: &str = "revision:";
+
+/// Published session revision ids by Word revision id.
+pub(crate) type PublishedRevisions = BTreeMap<u32, String>;
+
+/// The revision claims `txn` holds, whoever wrote them; `None` for one that names no Word id.
+pub(crate) type RevisionClaims = BTreeMap<String, Option<u32>>;
+
+pub(crate) fn revision_claims<T: ReadTxn>(txn: &T) -> RevisionClaims {
+    let Some(map) = txn.get_map(PARAGRAPH_IDS) else {
+        return RevisionClaims::new();
+    };
+    map.iter(txn)
+        .filter_map(|(key, value)| {
+            let revision = key.strip_prefix(REVISION_CLAIM)?;
+            let id = match &value {
+                Out::Any(Any::Map(claim)) => claim.get("revisionId").and_then(claimed_word_id),
+                _ => None,
+            };
+            Some((revision.to_owned(), id))
+        })
+        .collect()
+}
+
+fn claim_revision(txn: &mut TransactionMut<'_>, revision: &str, word_id: u32) {
+    txn.get_map(PARAGRAPH_IDS)
+        .expect("paragraph IDs root is declared by EditingDoc::new")
+        .insert(
+            txn,
+            format!("{REVISION_CLAIM}{revision}"),
+            Any::Map(Arc::new(HashMap::from([
+                ("published".to_owned(), Any::Bool(true)),
+                ("revisionId".to_owned(), Any::Number(f64::from(word_id))),
+            ]))),
+        );
+}
+
+impl EditingDoc {
+    /// The Word revision ids this session's owners published, those of resolved suggestions
+    /// included. Never read from the shared claims, which any peer could have written.
+    pub(crate) fn published_revisions(&self) -> PublishedRevisions {
+        self.published_revisions.lock().unwrap().clone()
+    }
+
+    pub(crate) fn set_published_revisions(&self, revisions: PublishedRevisions) {
+        *self.published_revisions.lock().unwrap() = revisions;
+    }
+
+    /// The `(claim, Word id)` of each of `saved` whose revision was published with another id, or
+    /// whose id was published for something else. Reads only.
+    pub(crate) fn stale_saved_revisions(
+        &self,
+        saved: &PublishedRevisions,
+    ) -> Vec<(String, String)> {
+        let published = self.published_revisions();
+        let revisions: HashSet<&str> = published.values().map(String::as_str).collect();
+        let comments = self.published_comments();
+        let comment_ids: HashSet<u32> = comments.values().map(|comment| comment.word_id).collect();
+        saved
+            .iter()
+            .filter(|&(id, revision)| {
+                published.get(id) != Some(revision)
+                    && (published.contains_key(id)
+                        || revisions.contains(revision.as_str())
+                        || comment_ids.contains(id))
+            })
+            .map(|(id, revision)| (format!("{REVISION_CLAIM}{revision}"), id.to_string()))
+            .collect()
+    }
+
+    /// The comment identities this session's owners published, deleted comments' included. Never
+    /// read from the shared claims, which any peer could have written.
+    pub(crate) fn published_comments(&self) -> PublishedComments {
+        self.published_comments.lock().unwrap().clone()
+    }
+
+    pub(crate) fn set_published_comments(&self, comments: PublishedComments) {
+        *self.published_comments.lock().unwrap() = comments;
+    }
+
+    /// Every Word paragraph ID the shared state or the source package holds or reserves.
+    pub(crate) fn reserved_paragraph_ids(&self) -> BTreeSet<u32> {
+        let source = self.source_index();
+        let mut ids: BTreeSet<u32> = Seen::scan(&self.yrs_doc().transact())
+            .ids
+            .into_iter()
+            .collect();
+        if let Some(source) = source {
+            ids.extend(&source.occupied);
+        }
+        ids
+    }
+
+    pub(crate) fn source_holds_paragraph_id(&self, id: u32) -> bool {
+        self.source_index()
+            .is_some_and(|source| source.occupied.contains(&id))
+    }
+
+    /// The Word paragraph IDs session paragraphs hold.
+    fn held_paragraph_ids(&self, txn: &Transaction<'_>) -> HashSet<u32> {
+        let source = self.source_index();
+        self.committed_scan(txn)
+            .pilcrows
+            .iter()
+            .filter_map(|pilcrow| parse_paragraph_id(&pilcrow.saved_id(source.as_deref())?.0))
+            .collect()
+    }
+
+    /// Whether a session paragraph holds the paragraph ID of one of `comments`.
+    pub(crate) fn paragraphs_hold_any(&self, comments: &PublishedComments) -> bool {
+        if comments.is_empty() {
+            return false;
+        }
+        let held = self.held_paragraph_ids(&self.yrs_doc().transact());
+        comments.values().any(|comment| {
+            parse_paragraph_id(&comment.para_id).is_some_and(|id| held.contains(&id))
+        })
+    }
+
+    /// The `(owner, paragraph ID)` of each of `saved` whose identity something else holds now, or
+    /// whose comment was published with another one. Reads only.
+    pub(crate) fn stale_saved_comments(&self, saved: &[SavedComment]) -> Vec<(String, String)> {
+        let published = self.published_comments();
+        let unpublished: Vec<&SavedComment> = saved
+            .iter()
+            .filter(|comment| published.get(&comment.key) != Some(comment))
+            .collect();
+        if unpublished.is_empty() {
+            return Vec::new();
+        }
+        let txn = self.yrs_doc().transact();
+        let claims = claims(&txn);
+        let held = self.held_paragraph_ids(&txn);
+        let word_ids: HashSet<u32> = published
+            .values()
+            .map(|comment| comment.word_id)
+            .chain(self.published_revisions().into_keys())
+            .collect();
+        let para_ids: HashSet<&str> = published
+            .values()
+            .map(|comment| comment.para_id.as_str())
+            .collect();
+        let durable_ids: HashSet<&str> = published
+            .values()
+            .filter_map(|comment| comment.durable_id.as_deref())
+            .collect();
+        unpublished
+            .into_iter()
+            .filter(|comment| {
+                let owner = comment.owner();
+                parse_paragraph_id(&comment.para_id).is_none_or(|id| {
+                    held.contains(&id)
+                        || claims
+                            .get(&id)
+                            .is_some_and(|claims| claims.iter().any(|claim| claim.owner != owner))
+                }) || published.contains_key(&comment.key)
+                    || word_ids.contains(&comment.word_id)
+                    || para_ids.contains(comment.para_id.as_str())
+                    || comment
+                        .durable_id
+                        .as_deref()
+                        .is_some_and(|id| durable_ids.contains(id))
+            })
+            .map(|comment| (comment.owner(), comment.para_id.clone()))
+            .collect()
+    }
+}
+
 fn claim<'a>(claims: &'a HashMap<u32, Vec<Claim>>, id: &str, owner: &str) -> Option<&'a Claim> {
     claims
         .get(&parse_paragraph_id(id)?)?
@@ -2686,6 +3033,24 @@ pub(crate) type SeenCell = Arc<Mutex<Option<Seen>>>;
 pub(crate) struct SeenIds {
     ids: HashSet<u32>,
     keys: HashSet<String>,
+}
+
+impl SeenIds {
+    /// The IDs and keys, each in ascending order.
+    pub(crate) fn to_parts(&self) -> (Vec<u32>, Vec<String>) {
+        let mut ids: Vec<_> = self.ids.iter().copied().collect();
+        let mut keys: Vec<_> = self.keys.iter().cloned().collect();
+        ids.sort_unstable();
+        keys.sort_unstable();
+        (ids, keys)
+    }
+
+    pub(crate) fn from_parts(ids: &[u32], keys: &[String]) -> Self {
+        Self {
+            ids: ids.iter().copied().collect(),
+            keys: keys.iter().cloned().collect(),
+        }
+    }
 }
 
 impl EditingDoc {
@@ -3920,6 +4285,18 @@ impl EditingDoc {
     /// The rest are marked published, so they keep their IDs against unsaved
     /// claims from other replicas. Writes nothing when nothing changes.
     pub fn record_saved_paragraph_ids(&self, saved: &[(String, String)]) -> Vec<(String, String)> {
+        self.record_saved_ids(saved, &[], &PublishedRevisions::new())
+    }
+
+    /// [`Self::record_saved_paragraph_ids`], publishing `comments` and `revisions` in the same
+    /// transaction. The caller has found none of them in [`Self::stale_saved_comments`] or
+    /// [`Self::stale_saved_revisions`].
+    pub(crate) fn record_saved_ids(
+        &self,
+        saved: &[(String, String)],
+        comments: &[SavedComment],
+        revisions: &PublishedRevisions,
+    ) -> Vec<(String, String)> {
         let source = self.source_index();
         let (stale, unpublished) = {
             let txn = self.yrs_doc().transact();
@@ -3984,11 +4361,43 @@ impl EditingDoc {
             }
             (stale, unpublished)
         };
-        if !unpublished.is_empty() {
+        let mut published = self.published_comments();
+        let comments: Vec<_> = comments
+            .iter()
+            .filter(|comment| published.get(&comment.key) != Some(comment))
+            .collect();
+        let mut published_revisions = self.published_revisions();
+        let revisions: Vec<_> = revisions
+            .iter()
+            .filter(|&(id, _)| !published_revisions.contains_key(id))
+            .collect();
+        if !unpublished.is_empty() || !comments.is_empty() || !revisions.is_empty() {
             let mut txn = self.transact_for(&EditCtx::system(""));
             for (id, owner, origin) in unpublished {
                 record_claim(&mut txn, &id, owner, origin, true);
             }
+            for comment in &comments {
+                comment.claim(&mut txn);
+            }
+            for (id, revision) in &revisions {
+                claim_revision(&mut txn, revision, **id);
+            }
+        }
+        if !revisions.is_empty() {
+            published_revisions.extend(
+                revisions
+                    .into_iter()
+                    .map(|(id, revision)| (*id, revision.clone())),
+            );
+            self.set_published_revisions(published_revisions);
+        }
+        if !comments.is_empty() {
+            published.extend(
+                comments
+                    .into_iter()
+                    .map(|comment| (comment.key.clone(), comment.clone())),
+            );
+            self.set_published_comments(published);
         }
         stale
     }
@@ -4584,6 +4993,96 @@ impl EditingDoc {
             })
     }
 
+    /// The root of every story that projects other than it was seeded, or that only the session or
+    /// only its source holds. Relationship aliases are not resolved.
+    pub(crate) fn edited_story_roots(&self, txn: &Transaction<'_>) -> BTreeSet<String> {
+        self.with_save_states(txn, |seeded, live| {
+            let changed =
+                |states: &HashMap<String, Arc<StoryState>>, story: &str, state: &StoryState| {
+                    states
+                        .get(story)
+                        .is_none_or(|other| !state.same_projection(other))
+                };
+            let edited = live
+                .iter()
+                .filter(|(story, now)| changed(seeded, story, now))
+                .chain(
+                    seeded
+                        .iter()
+                        .filter(|(story, was)| changed(live, story, was)),
+                );
+            edited.map(|(_, state)| state.root.clone()).collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The table cell and content control stories that project other than they were seeded, each
+    /// with the keys of its paragraphs that do, new ones included.
+    pub(crate) fn edited_nested_paragraphs(
+        &self,
+        txn: &Transaction<'_>,
+    ) -> BTreeMap<String, BTreeSet<String>> {
+        self.with_save_states(txn, |seeded, live| {
+            live.iter()
+                .filter(|(story, now)| **story != now.root)
+                .filter_map(|(story, now)| {
+                    let was = seeded.get(story)?;
+                    if now.same_projection(was) {
+                        return None;
+                    }
+                    let kept: HashMap<&str, &UnitState> = was
+                        .units
+                        .iter()
+                        .filter_map(|unit| Some((unit.key.as_deref()?, unit)))
+                        .collect();
+                    let edited = now
+                        .units
+                        .iter()
+                        .filter_map(|unit| Some((unit.key.as_deref()?, unit)))
+                        .filter(|(key, unit)| {
+                            kept.get(key)
+                                .is_none_or(|was| was.content_digest != unit.content_digest)
+                        })
+                        .map(|(key, _)| key.to_owned())
+                        .collect();
+                    Some((story.clone(), edited))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// `read` over the seeded and the live story states, or `None` for a session without a source
+    /// or without a change to it.
+    fn with_save_states<R>(
+        &self,
+        txn: &Transaction<'_>,
+        read: impl FnOnce(&HashMap<String, Arc<StoryState>>, &HashMap<String, Arc<StoryState>>) -> R,
+    ) -> Option<R> {
+        let source = self.source_index()?;
+        if self.unchanged_since_seeded() {
+            return None;
+        }
+        let seeded = source.seed_states();
+        let units = units_by_key(seeded);
+        let scan = self.committed_scan(txn);
+        let mut keys = HashSet::new();
+        let unique_keys = scan
+            .pilcrows
+            .iter()
+            .all(|pilcrow| keys.insert(pilcrow.key.as_str()));
+        let live = live_save_states(
+            self,
+            txn,
+            unique_keys,
+            Some(SaveSeeds {
+                stories: seeded,
+                units: &units,
+            }),
+        );
+        Some(read(seeded, &live))
+    }
+
     /// Source ordinals of the paragraphs seeded into `story`.
     pub(crate) fn seeded_ordinals(&self, story: &str) -> BTreeSet<u32> {
         let Some(source) = self.source_index() else {
@@ -4596,9 +5095,9 @@ impl EditingDoc {
                 state
                     .units
                     .iter()
-                    .filter_map(|unit| match source.view_of(unit.key.as_deref()?)? {
-                        ((_, ordinal), 0) => Some(ordinal),
-                        _ => None,
+                    .filter_map(|unit| {
+                        let ((_, ordinal), _) = source.view_of(unit.key.as_deref()?)?;
+                        Some(ordinal)
                     })
                     .collect()
             })
@@ -4644,18 +5143,14 @@ impl EditingDoc {
             Some(source.seed_states())
         };
         let ready_units = ready.map(units_by_key);
-        let live = if by_key.len() == scan.pilcrows.len() {
-            story_states_in(
-                self,
-                &txn,
-                ready
-                    .zip(ready_units.as_ref())
-                    .map(|(stories, units)| SaveSeeds { stories, units }),
-            )
-        } else {
-            self.save_story_states.lock().unwrap().clear();
-            story_states_within(self, &txn, None).unwrap_or_default()
-        };
+        let live = live_save_states(
+            self,
+            &txn,
+            by_key.len() == scan.pilcrows.len(),
+            ready
+                .zip(ready_units.as_ref())
+                .map(|(stories, units)| SaveSeeds { stories, units }),
+        );
         let mut plan = ParagraphSavePlan {
             assignments: source
                 .unbacked()
@@ -4684,12 +5179,22 @@ impl EditingDoc {
         };
         let seeded_units = ready_units.unwrap_or_else(|| units_by_key(seeded));
         let live_units = units_by_key(&live);
+        let aliases = self.header_footer_aliases_in(&txn);
+        let views: Vec<Option<&str>> = source
+            .parts
+            .iter()
+            .map(|part| shared_view(part, seeded, &live, &aliases))
+            .collect();
         let mut equal_output: HashMap<usize, Vec<_>> = HashMap::new();
         for key in provenance.equal_output_candidates() {
-            let Some(((index, ordinal), 0)) = source.view_of(key) else {
+            let Some(((index, ordinal), _)) = source.view_of(key) else {
                 continue;
             };
-            if !source.parts[index].as_written {
+            if !source.parts[index].as_written
+                || source
+                    .view_in(key, views[index])
+                    .is_none_or(|(_, rank)| rank != 0)
+            {
                 continue;
             }
             let Some((&(story, was), &(live_story, now))) =
@@ -4707,16 +5212,11 @@ impl EditingDoc {
                     .push((ordinal, proof));
             }
         }
-        let stories_of = |states: &HashMap<String, Arc<StoryState>>, part: &SourcePart| {
-            part_stories(states, part)
-                .into_iter()
-                .map(|(story, state)| (story.clone(), (state.fingerprint, state.comments.clone())))
-                .collect::<BTreeMap<_, _>>()
-        };
         'parts: for (index, part) in source.parts.iter().enumerate() {
             if seeded.is_empty() {
                 continue;
             }
+            let view = views[index];
             let patch_source = OnceCell::new();
             let load_source = || {
                 patch_source
@@ -4726,11 +5226,11 @@ impl EditingDoc {
             let load_xml = || load_source().map(ParagraphPatchSource::as_str);
             let mut patched_equal = Vec::new();
             if let Some((mut spliced, stale)) =
-                spliced_part(&source, index, seeded, &live, &by_key, load_xml)
+                spliced_part(&source, index, view, seeded, &live, &by_key, load_xml)
             {
-                let same_stories = part_stories(seeded, part)
+                let same_stories = part_stories(seeded, part, view)
                     .keys()
-                    .eq(part_stories(&live, part).keys());
+                    .eq(part_stories(&live, part, view).keys());
                 if part.as_written {
                     let inline_tail = ends_with_inline_tail(seeded, part);
                     let source_at = |ordinal| {
@@ -4772,8 +5272,7 @@ impl EditingDoc {
                                     .push(crate::paragraph_patch_plan::unproven_paragraph(ordinal));
                             }
                         };
-                        let Some(key) = part.backed.get(&ordinal).and_then(|keys| keys.first())
-                        else {
+                        let Some(key) = source.written_key(part, ordinal, view) else {
                             unavailable();
                             continue;
                         };
@@ -4921,15 +5420,12 @@ impl EditingDoc {
                         .filter(|ordinal| !spliced.section_only.contains(ordinal))
                         .collect();
                     let formatting = formatted.iter().all(|ordinal| {
-                        part.backed
-                            .get(ordinal)
-                            .and_then(|keys| keys.first())
-                            .is_some_and(|key| {
-                                seeded_units
-                                    .get(key.as_str())
-                                    .zip(live_units.get(key.as_str()))
-                                    .is_some_and(|((_, was), (_, now))| formatting_alone(was, now))
-                            })
+                        source.written_key(part, *ordinal, view).is_some_and(|key| {
+                            seeded_units
+                                .get(key.as_str())
+                                .zip(live_units.get(key.as_str()))
+                                .is_some_and(|((_, was), (_, now))| formatting_alone(was, now))
+                        })
                     });
                     if formatting && same_stories {
                         spliced.format_only = formatted;
@@ -4948,12 +5444,14 @@ impl EditingDoc {
                     }
                 }
             }
-            if !patched_equal.is_empty() || stories_of(seeded, part) != stories_of(&live, part) {
+            if !patched_equal.is_empty() || !same_stories_in(seeded, &live, part, view) {
                 let mut touched: Vec<u32> = part
                     .backed
                     .iter()
                     .filter(|(_, keys)| {
-                        keys.iter().any(|key| {
+                        let written =
+                            |key: &&String| view.is_none_or(|root| source.is_seeded_in(key, root));
+                        keys.iter().filter(written).any(|key| {
                             seeded_units.get(key.as_str()).is_some_and(|(story, was)| {
                                 live_units.get(key.as_str()).is_none_or(|(now_story, now)| {
                                     story != now_story
@@ -5034,10 +5532,12 @@ fn units_by_key(states: &HashMap<String, Arc<StoryState>>) -> UnitIndex<'_> {
     UnitIndex { by_key, unique }
 }
 
-/// The stories seeded from `part`, cells and content controls nested in them included.
+/// The stories seeded from `part`, cells and content controls nested in them included; only those
+/// of root story `view` when one is given.
 fn part_stories<'a>(
     states: &'a HashMap<String, Arc<StoryState>>,
     part: &SourcePart,
+    view: Option<&str>,
 ) -> BTreeMap<&'a String, &'a StoryState> {
     let prefix = match part.kind {
         SourceStoryKind::Footnote => Some("fn:"),
@@ -5046,12 +5546,73 @@ fn part_stories<'a>(
     };
     states
         .iter()
-        .filter(|(_, state)| {
-            part.roots.contains(&state.root)
-                || prefix.is_some_and(|prefix| state.root.starts_with(prefix))
+        .filter(|(_, state)| match view {
+            Some(root) => state.root == root,
+            None => {
+                part.roots.contains(&state.root)
+                    || prefix.is_some_and(|prefix| state.root.starts_with(prefix))
+            }
         })
         .map(|(story, state)| (story, state.as_ref()))
         .collect()
+}
+
+/// Whether the stories of `part`, or those of its root story `view`, project as they were seeded.
+fn same_stories_in(
+    seeded: &HashMap<String, Arc<StoryState>>,
+    live: &HashMap<String, Arc<StoryState>>,
+    part: &SourcePart,
+    view: Option<&str>,
+) -> bool {
+    let (before, after) = (
+        part_stories(seeded, part, view),
+        part_stories(live, part, view),
+    );
+    before.len() == after.len()
+        && before
+            .iter()
+            .zip(&after)
+            .all(|((story, was), (other, now))| {
+                story == other && was.fingerprint == now.fingerprint && was.comments == now.comments
+            })
+}
+
+/// The root story a save writes a header or footer part from when several relationships show it:
+/// the one edited view, or the first live one. `None` for a part with one root, when several
+/// views were edited, and when a view is gone without an alias for a live one.
+fn shared_view<'a>(
+    part: &'a SourcePart,
+    seeded: &HashMap<String, Arc<StoryState>>,
+    live: &HashMap<String, Arc<StoryState>>,
+    aliases: &[(String, String)],
+) -> Option<&'a str> {
+    if !matches!(part.kind, SourceStoryKind::Header | SourceStoryKind::Footer)
+        || part.roots.len() < 2
+    {
+        return None;
+    }
+    let (held, missing): (Vec<&str>, Vec<&str>) = part
+        .roots
+        .iter()
+        .map(String::as_str)
+        .partition(|root| live.contains_key(*root));
+    let aliased = |root: &str| {
+        aliases.iter().any(|(alias, canonical)| {
+            root == crate::header_footer::story_id(alias)
+                && held.contains(&crate::header_footer::story_id(canonical).as_str())
+        })
+    };
+    if !missing.into_iter().all(aliased) {
+        return None;
+    }
+    let mut edited = held
+        .iter()
+        .filter(|root| !same_stories_in(seeded, live, part, Some(**root)));
+    match (edited.next(), edited.next()) {
+        (None, _) => held.first().copied(),
+        (Some(root), None) => Some(*root),
+        _ => None,
+    }
 }
 
 fn separator_paragraphs<'a>(
@@ -5163,13 +5724,13 @@ fn shaped_table_payload(
 fn admit_row_splices(
     was: &UnitState,
     now: &UnitState,
-    origin: (&SourceIndex, usize, bool),
+    origin: (&SourceIndex, usize, Option<&str>, bool),
     before: &BTreeMap<&String, &StoryState>,
     after: &BTreeMap<&String, &StoryState>,
     edits: &mut RowSplices,
     simple_table: impl Fn(u32) -> bool,
 ) -> Option<()> {
-    let (source, index, patch_tables) = origin;
+    let (source, index, view, patch_tables) = origin;
     if was.blocks == now.blocks {
         return Some(());
     }
@@ -5231,7 +5792,7 @@ fn admit_row_splices(
                     let Some(key) = unit.key.as_deref() else {
                         continue;
                     };
-                    if let Some(((part_index, ordinal), 0)) = source.view_of(key) {
+                    if let Some(((part_index, ordinal), 0)) = source.view_in(key, view) {
                         if part_index != index {
                             return None;
                         }
@@ -5348,7 +5909,8 @@ fn admit_row_splices(
     Some(())
 }
 
-/// `source.parts[index]` as a part a save can splice: one whose stories still hold, in order
+/// `source.parts[index]`, written from its root story `view` when several show it, as a part a
+/// save can splice: one whose stories still hold, in order
 /// and each with the block embeds it was seeded with, the paragraphs seeded from it that they
 /// hold, each the only view of its source paragraph. Removed source paragraphs held no block
 /// embeds, and a paragraph the source lacks holds none and sits next to a source paragraph of
@@ -5356,17 +5918,23 @@ fn admit_row_splices(
 fn spliced_part<'a>(
     source: &SourceIndex,
     index: usize,
+    view: Option<&str>,
     seeded: &HashMap<String, Arc<StoryState>>,
     live: &HashMap<String, Arc<StoryState>>,
     by_key: &HashMap<&str, &Pilcrow>,
     load_xml: impl Fn() -> Option<&'a str>,
 ) -> Option<(SplicedPart, HashSet<String>)> {
     let part = &source.parts[index];
-    if part.kind == SourceStoryKind::Comment || part.backed.values().any(|views| views.len() != 1) {
+    if part.kind == SourceStoryKind::Comment
+        || part.backed.iter().any(|(&ordinal, keys)| match view {
+            Some(_) => source.written_key(part, ordinal, view).is_none(),
+            None => keys.len() != 1,
+        })
+    {
         return None;
     }
-    let before = part_stories(seeded, part);
-    let after = part_stories(live, part);
+    let before = part_stories(seeded, part, view);
+    let after = part_stories(live, part, view);
     let simple_table = |ordinal| source.simple_table(index, ordinal, &load_xml);
     let admit = |patch_tables| {
         let mut rows = RowSplices::default();
@@ -5378,7 +5946,7 @@ fn spliced_part<'a>(
                 admit_row_splices(
                     was,
                     is,
-                    (source, index, patch_tables),
+                    (source, index, view, patch_tables),
                     &before,
                     &after,
                     &mut rows,
@@ -5427,7 +5995,7 @@ fn spliced_part<'a>(
                 if live_keys.contains(key) {
                     continue;
                 }
-                match source.view_of(key) {
+                match source.view_in(key, view) {
                     Some(((part_index, ordinal), 0)) if part_index == index => {
                         removed.push(ordinal)
                     }
@@ -5477,7 +6045,7 @@ fn spliced_part<'a>(
             if is_keys.contains(key) {
                 continue;
             }
-            match source.view_of(key) {
+            match source.view_in(key, view) {
                 Some(((part_index, ordinal), 0)) if part_index == index && !was.has_blocks() => {
                     removed.push(ordinal);
                 }
@@ -5497,7 +6065,7 @@ fn spliced_part<'a>(
             }
             let Some(was) = was_keys.get(key) else {
                 if !is.has_blocks()
-                    && let Some(((part_index, ordinal), 0)) = source.view_of(key)
+                    && let Some(((part_index, ordinal), 0)) = source.view_in(key, view)
                     && part_index == index
                     && seeded_story_by_key
                         .get(key)
@@ -5529,7 +6097,7 @@ fn spliced_part<'a>(
                 continue;
             };
             let same = was.content_digest == is.content_digest;
-            match source.view_of(key) {
+            match source.view_in(key, view) {
                 Some(((part_index, ordinal), 0)) if part_index == index => {
                     paragraphs.push((ordinal, key.to_owned()));
                     if !same {
@@ -5547,7 +6115,7 @@ fn spliced_part<'a>(
                     && !source.seeded.contains_key(key)
                     && was.blocks == is.blocks =>
                 {
-                    let ordinal = last_block_paragraph(was, &before, source, index)?;
+                    let ordinal = last_block_paragraph(was, &before, source, index, view)?;
                     if !synthetic(key) || is.inline {
                         inserted.push(SpliceAnchor::After(ordinal));
                     }
@@ -5555,7 +6123,7 @@ fn spliced_part<'a>(
                 }
                 None if same && synthetic(key) => {
                     if is.has_blocks() && was.blocks == is.blocks {
-                        anchor = last_block_paragraph(is, &before, source, index);
+                        anchor = last_block_paragraph(is, &before, source, index, view);
                     }
                 }
                 _ => return None,
@@ -5588,6 +6156,12 @@ fn spliced_part<'a>(
             .into_iter()
             .map(|ordinal| (ordinal, occurrence_owner(part, ordinal))),
     );
+    let mut stories: Vec<String> = Vec::new();
+    for root in &part.roots {
+        if after.contains_key(root) && !stories.contains(root) {
+            stories.push(root.clone());
+        }
+    }
     paragraphs.sort_unstable();
     changed.sort_unstable();
     removed.sort_unstable();
@@ -5595,6 +6169,7 @@ fn spliced_part<'a>(
     Some((
         SplicedPart {
             part: part.path().to_owned(),
+            stories,
             sha256: part.sha256.clone(),
             paragraphs,
             changed,
@@ -5615,12 +6190,14 @@ fn last_block_paragraph(
     stories: &BTreeMap<&String, &StoryState>,
     source: &SourceIndex,
     index: usize,
+    view: Option<&str>,
 ) -> Option<u32> {
     fn visit(
         unit: &UnitState,
         stories: &BTreeMap<&String, &StoryState>,
         source: &SourceIndex,
         index: usize,
+        view: Option<&str>,
         visited: &mut HashSet<String>,
         ordinals: &mut Vec<u32>,
     ) -> Option<()> {
@@ -5642,14 +6219,14 @@ fn last_block_paragraph(
                 }
                 for child in &stories.get(&story.to_owned())?.units {
                     if let Some(key) = child.key.as_deref()
-                        && let Some(((part, ordinal), 0)) = source.view_of(key)
+                        && let Some(((part, ordinal), 0)) = source.view_in(key, view)
                     {
                         if part != index {
                             return None;
                         }
                         ordinals.push(ordinal);
                     }
-                    visit(child, stories, source, index, visited, ordinals)?;
+                    visit(child, stories, source, index, view, visited, ordinals)?;
                 }
             }
         }
@@ -5661,6 +6238,7 @@ fn last_block_paragraph(
         stories,
         source,
         index,
+        view,
         &mut HashSet::new(),
         &mut ordinals,
     )?;
@@ -5895,7 +6473,7 @@ fn source_rewrite_loss(xml: &str, content_controls: bool) -> Option<KeptReason> 
 /// Whether a story of `part` ends with inline content after its last pilcrow. Such a part
 /// splices only since the unchanged tail is accepted; before, it was always written whole.
 fn ends_with_inline_tail(seeded: &HashMap<String, Arc<StoryState>>, part: &SourcePart) -> bool {
-    part_stories(seeded, part)
+    part_stories(seeded, part, None)
         .values()
         .any(|state| split_tail(&state.units).1.is_some_and(|tail| tail.inline))
 }

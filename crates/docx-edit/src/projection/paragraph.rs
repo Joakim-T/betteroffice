@@ -85,7 +85,10 @@ pub(super) fn formatting(
         attr_string(&properties.values, "pStyle"),
         story.table_paragraph_formatting.clone(),
     );
-    written(story_id, &properties.values, inherited, source)
+    // `inherited` holds the table style around a nested story, so its paragraphs compare as those
+    // of its root.
+    let root = crate::structured::source::story_root(story_id);
+    written(root, &properties.values, inherited, source)
 }
 
 /// The paragraph properties an export writes for pilcrow `values` in `story_id`, given the

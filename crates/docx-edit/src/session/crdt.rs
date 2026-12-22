@@ -32,7 +32,8 @@ fn seed_paragraph(value: &Value) -> (String, String, String) {
 }
 
 impl EditSessionCore {
-    /// Hydrates from a yrs v1 update. The first load after an unseeded open retains prior
+    /// Hydrates from a yrs v1 update. The first load after an unseeded open compares the loaded
+    /// comments with the source. State seeded without comment metadata instead retains prior
     /// comment writes and marks loaded fields differing from seed placeholders as authored.
     pub fn load(&self, update: &[u8]) -> EngineResult<()> {
         let session_id = self.engine.doc().session_id();
@@ -303,6 +304,15 @@ impl EditSessionCore {
         options: &crate::save::session::SessionSaveOptions,
     ) -> Result<crate::save::session::SessionSave, crate::save::session::SessionSaveError> {
         self.on_stack(|| self.engine.doc().save_docx_with_options(options))
+    }
+
+    /// [`EditingDoc::check_save`] for this session's document.
+    pub fn check_save(
+        &self,
+        options: &crate::save::session::SessionSaveOptions,
+    ) -> Result<crate::save::session::SessionSaveReport, crate::save::session::SessionSaveError>
+    {
+        self.on_stack(|| self.engine.doc().check_save(options))
     }
 
     /// The bytes a `media:{n}` image source displays, as the part's

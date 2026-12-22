@@ -203,8 +203,12 @@ export function syncFrameBytes(payloadBytes: number): number {
 export const CHUNKED_SYNC_CLIENT = Number.MAX_SAFE_INTEGER;
 export const OPEN_SYNC_CLIENT = Number.MAX_SAFE_INTEGER - 1;
 
-/** `clientId`, refused when it is one of the reserved request entries. */
+/** Writes the comment seed marker in every seeded state; the engine refuses it as an editing client. */
+export const COMMENT_SEED_CLIENT = 2 ** 53 - 2 ** 49;
+
+/** `clientId`, refused when it is one of the reserved request entries or the comment seed's client. */
 export function requireUnreservedClientId(clientId: number): number {
+  if (clientId === COMMENT_SEED_CLIENT) throw new RangeError(`clientId ${clientId} is reserved`);
   if (clientId >= OPEN_SYNC_CLIENT) {
     throw new RangeError('clientId must be below Number.MAX_SAFE_INTEGER - 1');
   }

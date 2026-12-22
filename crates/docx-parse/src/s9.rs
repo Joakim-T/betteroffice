@@ -246,6 +246,22 @@ pub(crate) fn source_body_blocks(
     Some(parsed?.document.package.document.content)
 }
 
+/// The package `parts` hold, every story's paragraphs carrying their source ordinals.
+pub(crate) fn source_package(
+    parts: &[(String, Vec<u8>)],
+    data: Option<&[u8]>,
+    limits: &ParseLimits,
+) -> Option<S9PackageWire> {
+    let options = S9ParseOptions {
+        source_ordinals: true,
+        detect_variables: false,
+        ..Default::default()
+    };
+    let (parsed, _) =
+        parse_s9_package(parts, data.unwrap_or_default(), options, limits, None, None).ok()?;
+    Some(parsed?.document.package)
+}
+
 /// [`parse_docx_s9_wire_parts_with_limits`] leaving the media in the package:
 /// an image names its part by a [`MediaTable`] token where it would carry a
 /// `data:` URL, and the envelope lists no media entries. Watermarks keep
@@ -819,7 +835,7 @@ fn parse_s9_package_inner<'a>(
         if options.parse_notes {
             let all_footnotes = parse_note_part(
                 parts,
-                "word/footnotes.xml",
+                &document_path,
                 true,
                 &relationships,
                 Some(&theme),
@@ -834,7 +850,7 @@ fn parse_s9_package_inner<'a>(
             )?;
             let all_endnotes = parse_note_part(
                 parts,
-                "word/endnotes.xml",
+                &document_path,
                 false,
                 &relationships,
                 Some(&theme),

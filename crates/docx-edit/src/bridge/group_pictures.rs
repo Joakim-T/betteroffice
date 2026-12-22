@@ -40,6 +40,7 @@ impl PartialEq for GroupPictureSources {
 pub(crate) fn source_shapes(
     bytes: PackageBytes,
     roots: &std::collections::HashMap<String, SourceStory>,
+    [footnotes, endnotes]: [Option<&str>; 2],
 ) -> GroupPictureSources {
     let Ok(package) = RetainedPackage::from_bytes(bytes) else {
         return GroupPictureSources::default();
@@ -76,8 +77,8 @@ pub(crate) fn source_shapes(
             .or_default()
             .push((story.as_str(), source.item_id.as_deref()));
     }
-    for (part, story) in [(FOOTNOTES_PART, "footnote"), (ENDNOTES_PART, "endnote")] {
-        if parts.contains_key(part) {
+    for (part, story) in [(footnotes, "footnote"), (endnotes, "endnote")] {
+        if let Some(part) = part.filter(|part| parts.contains_key(*part)) {
             by_part.entry(part).or_default().push((story, None));
         }
     }
@@ -690,7 +691,11 @@ mod tests {
                 relationships.clone(),
             ));
         }
-        let sources = source_shapes(ooxml_opc::rezip_parts(&parts).unwrap().into(), &roots);
+        let sources = source_shapes(
+            ooxml_opc::rezip_parts(&parts).unwrap().into(),
+            &roots,
+            [Some(FOOTNOTES_PART), Some(ENDNOTES_PART)],
+        );
         assert_eq!(sources.shapes.len(), roots.len());
         for story in roots.keys() {
             assert!(

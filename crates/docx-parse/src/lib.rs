@@ -134,8 +134,8 @@ pub use relationships::{
     Relationship, RelationshipMap, RelationshipPart, RelationshipTarget, TargetMode, WireEnvelope,
     filter_by_type, footers, get_relationship_type_name, headers, hyperlinks, images,
     is_external_hyperlink, is_footer_relationship, is_header_relationship, is_image_relationship,
-    parse_docx_relationship_parts, parse_relationships, relationship_types, resolve_relationship,
-    resolve_relationship_target, resolve_relative_path, resolve_target,
+    note_part_path, parse_docx_relationship_parts, parse_relationships, relationship_types,
+    resolve_relationship, resolve_relationship_target, resolve_relative_path, resolve_target,
 };
 pub use s2::{
     ElementLeaf, S2Projection, S2WireEnvelope, S2XmlPart, parse_docx_s2_projection,

@@ -1526,7 +1526,7 @@ fn save_applied(
         .map_err(SessionSaveError::Write)?;
     let (bytes, report) = write_docx_s13_parts_with_report(prepared.request, &parts, Some(source))
         .map_err(|error| SessionSaveError::Write(error.to_string()))?;
-    if let Some(body) = prepared.spliced_body
+    if let Some(body) = prepared.check.body
         && let Ok(archive) = verify::checked_output_archive(&bytes, limits)
     {
         let before = parts

@@ -210,6 +210,7 @@ name = "betteroffice-docx-python"
 version = "0.4.1"
 dependencies = [
  "betteroffice-docx",
+ "betteroffice-docx-edit",
  "betteroffice-docx-layout",
  "betteroffice-docx-parse",
  "betteroffice-python-common",

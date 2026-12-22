@@ -330,6 +330,46 @@ fn mapping_survives_hydration_without_source_bytes() {
 }
 
 #[test]
+fn a_room_holding_one_story_for_three_relationships_saves_the_part_once() {
+    let source = fixture::package(
+        &[
+            ("rId7", "header1.xml"),
+            ("rId9", "./header1.xml"),
+            ("rId11", "header1.xml"),
+        ],
+        &[],
+    );
+    let doc = seeded(&source);
+    let mut expected = ooxml_opc::unzip_parts(&source).unwrap();
+    for (story, part, from, to) in [
+        ("body", "word/document.xml", "Section 0", "New Section 0"),
+        (
+            "hf:rId7",
+            "word/header1.xml",
+            "Shared band",
+            "New Shared band",
+        ),
+    ] {
+        doc.insert_text(
+            &EditCtx::local("Ada", "2030-01-02T03:04:05Z"),
+            Position::new(story, 0),
+            "New ",
+            FormatPolicy::Inherit,
+        )
+        .unwrap();
+        let (_, bytes) = expected.iter_mut().find(|(path, _)| path == part).unwrap();
+        let xml = std::str::from_utf8(bytes).unwrap();
+        *bytes = xml.replace(from, to).into_bytes();
+        let saved = doc.save_docx().unwrap();
+        assert_eq!(
+            ooxml_opc::unzip_parts(&saved.bytes).unwrap(),
+            expected,
+            "{story}"
+        );
+    }
+}
+
+#[test]
 fn legacy_stories_deactivate_the_whole_group_after_later_updates() {
     for alias in ["hf:rId9", "hf:rId9:t0:r0c0", "hf:rId9:sdt0"] {
         let doc = seeded(&fixture::package(

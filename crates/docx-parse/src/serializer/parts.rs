@@ -449,6 +449,11 @@ pub(crate) fn serialize_comments_projection(
     ))
 }
 
+/// The comments part of a document whose last comment was deleted.
+pub(super) fn empty_comments_part() -> String {
+    format!("{XML_DECLARATION}<w:comments {FULL_NAMESPACES} {MC_IGNORABLE}></w:comments>")
+}
+
 pub fn serialize_comments_extended_part(para_infos: &[CommentParaInfo]) -> String {
     if para_infos.is_empty() {
         return String::new();
@@ -513,11 +518,7 @@ pub fn serialize_comments_extensible_part(
         let Some(date) = comment.date.as_deref().filter(|date| !date.is_empty()) else {
             continue;
         };
-        let mut date_utc = date.to_owned();
-        if !date_utc.ends_with('Z') {
-            date_utc.push('Z');
-        }
-        strip_milliseconds(&mut date_utc);
+        let date_utc = comment_date_utc(date);
         content.push_str("<w16cex:commentExtensible w16cex:durableId=\"");
         content.push_str(&info.durable_id);
         content.push_str("\" w16cex:dateUtc=\"");
@@ -527,6 +528,16 @@ pub fn serialize_comments_extensible_part(
     format!(
         "{XML_DECLARATION}<w16cex:commentsExtensible {FULL_NAMESPACES} {MC_IGNORABLE}>{content}</w16cex:commentsExtensible>"
     )
+}
+
+/// The `w16cex:dateUtc` a comment dated `date` is written with.
+pub(super) fn comment_date_utc(date: &str) -> String {
+    let mut date_utc = date.to_owned();
+    if !date_utc.ends_with('Z') {
+        date_utc.push('Z');
+    }
+    strip_milliseconds(&mut date_utc);
+    date_utc
 }
 
 fn serialize_comment(
@@ -550,12 +561,9 @@ fn serialize_comment(
     output.push_str("<w:comment w:id=\"");
     output.push_str(&js_number(comment.id));
     output.push('"');
-    if !comment.author.is_empty() {
-        output.push_str(" w:author=\"");
-        output.push_str(&escape_xml(&comment.author));
-        output.push('"');
-    }
-    output.push_str(" w:initials=\"");
+    output.push_str(" w:author=\"");
+    output.push_str(&escape_xml(&comment.author));
+    output.push_str("\" w:initials=\"");
     output.push_str(&escape_xml(
         comment
             .initials
@@ -874,7 +882,7 @@ fn is_ecmascript_trim_character(character: char) -> bool {
     )
 }
 
-fn strip_milliseconds(date: &mut String) {
+pub(super) fn strip_milliseconds(date: &mut String) {
     let bytes = date.as_bytes();
     if bytes.len() >= 5
         && bytes[bytes.len() - 5] == b'.'
@@ -1124,6 +1132,15 @@ mod tests {
         assert_eq!(saved[0].durable_id, infos[0].durable_id);
         assert_eq!(saved[0].last_para_id, infos[0].last_para_id);
         assert_ne!(saved[0].durable_id, saved[1].durable_id);
+    }
+
+    #[test]
+    fn a_cleared_author_is_written_empty_and_a_cleared_date_is_left_out() {
+        let mut cleared = comment(1.0, None, "text");
+        cleared.author.clear();
+        cleared.date = Some(String::new());
+        let (xml, _) = try_serialize_comments_with_info(&[cleared], &mut context()).unwrap();
+        assert!(xml.contains("<w:comment w:id=\"1\" w:author=\"\" w:initials=\"\">"));
     }
 
     #[test]

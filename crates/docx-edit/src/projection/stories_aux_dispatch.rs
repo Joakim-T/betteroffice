@@ -1,9 +1,10 @@
 use docx_parse::BlockContent;
+use docx_parse::formatting::NumberingProperties;
 use docx_parse::paragraph::Paragraph;
 
 use super::{
-    ProjectionContext, ProjectionError, ProjectionFamily, ProjectionHooks, StoryPosition,
-    StoryProjection,
+    CreatedListSite, ListSlot, ProjectionContext, ProjectionError, ProjectionFamily,
+    ProjectionHooks, StoryPosition, StoryProjection, created_list_placeholder,
 };
 use crate::ParagraphProperties;
 
@@ -36,22 +37,34 @@ impl ProjectionHooks for Hooks {
 
     fn finish_paragraph(
         &self,
-        _context: &mut ProjectionContext<'_, '_>,
+        context: &mut ProjectionContext<'_, '_>,
         story: &mut StoryPosition<'_>,
         properties: Option<&ParagraphProperties>,
         source: Option<&Paragraph>,
         paragraph: &mut Paragraph,
     ) -> Result<(), ProjectionError> {
-        if matches!(
-            properties.and_then(|properties| crate::resolve_list_identity(&properties.values)),
-            Some(crate::ListIdentity::Created { .. })
-        ) {
-            story.result.defer(
-                self.family(),
-                crate::LIST_DEF,
-                story.id,
-                Some(story.state.paragraph_index),
-            );
+        if let Some(crate::ListIdentity::Created { key, level }) =
+            properties.and_then(|properties| crate::resolve_list_identity(&properties.values))
+        {
+            if context.native_save
+                && context.input.root_stories.is_none()
+                && level.fract() == 0.0
+                && (0.0..=8.0).contains(&level)
+            {
+                let formatting = paragraph.formatting.get_or_insert_default();
+                formatting.num_pr = Some(NumberingProperties {
+                    num_id: Some(created_list_placeholder(&key)),
+                    ilvl: Some(level),
+                });
+                formatting.num_pr_from_style = None;
+                story.result.created_list_sites.push(CreatedListSite {
+                    paragraph: story.result.paragraph_session_keys.len(),
+                    slot: ListSlot::Current,
+                    key,
+                });
+            } else {
+                story.defer_here(self.family(), crate::LIST_DEF);
+            }
         }
         if let Some(section) = source.and_then(|source| source.section_properties.as_ref()) {
             story.defer_here(self.family(), "sectionRanges");

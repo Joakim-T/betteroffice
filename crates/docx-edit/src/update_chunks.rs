@@ -99,6 +99,111 @@ pub(crate) fn validate_peer_update(
     Ok(())
 }
 
+/// A root map entry one reserved client writes, and nothing else.
+pub(crate) struct ReservedEntry {
+    client: u64,
+    client_bytes: Vec<u8>,
+    written: Vec<u8>,
+    root: &'static str,
+    prefix: &'static str,
+}
+
+impl ReservedEntry {
+    /// `update` is the client's only update; `prefix` starts every key of `root` it reserves.
+    pub(crate) fn new(
+        update: &[u8],
+        root: &'static str,
+        prefix: &'static str,
+    ) -> Result<Self, SplitError> {
+        let (sections, _) = parse(update)?;
+        let [section] = sections.as_slice() else {
+            return Err(SplitError::Malformed);
+        };
+        let [written] = section.structs.as_slice() else {
+            return Err(SplitError::Malformed);
+        };
+        let mut client_bytes = Vec::new();
+        write_var(&mut client_bytes, section.client);
+        Ok(Self {
+            client: section.client,
+            client_bytes,
+            written: update[written.offset..section.end].to_vec(),
+            root,
+            prefix,
+        })
+    }
+
+    /// Whether `bytes` write no other reserved key and never overwrite or remove the entry.
+    pub(crate) fn kept_by(&self, bytes: &[u8]) -> Result<bool, SplitError> {
+        if [self.prefix.as_bytes(), &self.client_bytes]
+            .iter()
+            .all(|named| memchr::memmem::find(bytes, named).is_none())
+        {
+            return Ok(true);
+        }
+        let mut scanner = Scanner::new(bytes);
+        for _ in 0..scanner.count()? {
+            let count = scanner.count()?;
+            let client = scanner.var()?;
+            let clock = scanner.var_u32()?;
+            for _ in 0..count {
+                let start = scanner.pos;
+                if bytes.get(start) == Some(&BLOCK_SKIP_REF_NUMBER) {
+                    scanner.byte()?;
+                    scanner.var_u32()?;
+                    continue;
+                }
+                let block = scanner.block()?;
+                let kept = if client == self.client {
+                    count == 1 && clock == 0 && bytes[start..scanner.pos] == self.written
+                } else {
+                    block.root_entry.is_none_or(|(name, key)| {
+                        name != self.root || !key.starts_with(self.prefix)
+                    }) && block
+                        .dependencies
+                        .iter()
+                        .flatten()
+                        .all(|(dependency, _)| *dependency != self.client)
+                };
+                if !kept {
+                    return Ok(false);
+                }
+            }
+        }
+        let deleted = DeleteSet::scan(&mut scanner)?;
+        Ok(deleted
+            .clients
+            .iter()
+            .all(|(client, _)| *client != self.client))
+    }
+}
+
+/// Whether `holds` every struct the structs of `bytes` name as an origin or parent.
+pub(crate) fn depends_only_on(
+    bytes: &[u8],
+    holds: impl Fn(u64, u32) -> bool,
+) -> Result<bool, SplitError> {
+    let mut scanner = Scanner::new(bytes);
+    for _ in 0..scanner.count()? {
+        let count = scanner.count()?;
+        scanner.var()?;
+        scanner.var_u32()?;
+        for _ in 0..count {
+            if bytes.get(scanner.pos) == Some(&BLOCK_SKIP_REF_NUMBER) {
+                scanner.byte()?;
+                scanner.var_u32()?;
+                continue;
+            }
+            let block = scanner.block()?;
+            let held = |(client, clock): &(u64, u32)| holds(*client, *clock);
+            if !block.dependencies.iter().flatten().all(held) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Why a diff was not split; the caller then sends it whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SplitError {
@@ -467,9 +572,11 @@ fn write_var(bytes: &mut Vec<u8>, mut value: u64) {
     bytes.push(value as u8);
 }
 
-struct Block {
+struct Block<'a> {
     len: u32,
     dependencies: [Option<(u64, u32)>; 3],
+    /// The root type and key of a root map entry's first write.
+    root_entry: Option<(&'a str, &'a str)>,
 }
 
 struct Scanner<'a> {
@@ -609,9 +716,10 @@ impl<'a> Scanner<'a> {
     }
 
     /// Reads one struct, returning its clock length and the ids it depends on.
-    fn block(&mut self) -> Result<Block, SplitError> {
+    fn block(&mut self) -> Result<Block<'a>, SplitError> {
         let info = self.byte()?;
         let mut dependencies = [None; 3];
+        let (mut root, mut root_entry) = (None, None);
         if info == BLOCK_SKIP_REF_NUMBER {
             return Err(SplitError::Unsupported);
         }
@@ -620,7 +728,11 @@ impl<'a> Scanner<'a> {
             return if len == 0 {
                 Err(SplitError::Malformed)
             } else {
-                Ok(Block { len, dependencies })
+                Ok(Block {
+                    len,
+                    dependencies,
+                    root_entry,
+                })
             };
         }
         if info & HAS_ORIGIN != 0 {
@@ -632,13 +744,12 @@ impl<'a> Scanner<'a> {
         if info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN) == 0 {
             match self.var()? {
                 0 => dependencies[2] = Some(self.id()?),
-                1 => {
-                    self.string()?;
-                }
+                1 => root = Some(self.string()?),
                 _ => return Err(SplitError::Malformed),
             }
             if info & HAS_PARENT_SUB != 0 {
-                self.string()?;
+                let key = self.string()?;
+                root_entry = root.map(|root| (root, key));
             }
         }
         let len = match info & 0x1f {
@@ -704,7 +815,11 @@ impl<'a> Scanner<'a> {
         if len == 0 {
             return Err(SplitError::Malformed);
         }
-        Ok(Block { len, dependencies })
+        Ok(Block {
+            len,
+            dependencies,
+            root_entry,
+        })
     }
 }
 

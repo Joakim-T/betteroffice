@@ -3,9 +3,11 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 
+import { parseDocx } from '../docx';
 import { rezipPartsToArrayBuffer, toBytes, type PartsMap } from '../docx/rezip/parts';
 import { createEditSession, preloadEditWasm, type EditSession } from '../wasm/edit';
-import { preloadOpcWasm } from '../wasm/opc';
+import { preloadOpcWasm, unzipContainer } from '../wasm/opc';
+import { documentToYrs } from './documentToYrs';
 import { mergeDocxHostMetadata, saveEditorDocument } from './editorSave';
 import type { DocxEditStep } from './edits';
 import { PeerMetadataError, type YrsDocxHost, type YrsOpeningOptions, type YrsSession } from './index';
@@ -184,9 +186,9 @@ function pair(
   bytes: Uint8Array,
   worker: YrsSession,
   host: YrsDocxHost,
-  options: YrsOpeningOptions = {}
+  options: YrsOpeningOptions = {},
+  state = worker.encodeState()
 ) {
-  const state = worker.encodeState();
   const metadata = worker.encodePeerMetadata();
   const baseline = session();
   const bootstrapped = session();
@@ -289,46 +291,96 @@ function setComment(peer: YrsSession, author: string, body: unknown): void {
   }]);
 }
 
-for (const authored of [false, true]) {
-  test(`comment baseline excludes worker write history with authored=${authored}`, async () => {
+/** The comment as the structured export and the comment list read it. */
+function readComment(peer: YrsSession) {
+  const result = peer.exportStructured({ revisionView: 'markup', stories: ['comments'] });
+  if (!result.ok) throw new Error(result.failure.message);
+  const story = result.content.stories.find((entry) => entry.comment?.id === '1')!;
+  const { author, date, body } = peer.listComments().find((comment) => comment.id === '1')!;
+  return {
+    exported: { author: story.comment!.author, date: story.comment!.date, blocks: JSON.stringify(story.blocks) },
+    listed: { author, date, body: JSON.stringify(body) },
+  };
+}
+
+/** The author and date `word/comments.xml` holds for its first comment, undefined when absent. */
+function writtenComment(docx: Uint8Array) {
+  const xml = new TextDecoder().decode(unzipContainer(docx)['word/comments.xml']!);
+  const opening = /<w:comment [^>]*>/.exec(xml)![0];
+  const attribute = (name: string) => new RegExp(` w:${name}="([^"]*)"`).exec(opening)?.[1];
+  return { author: attribute('author'), date: attribute('date') };
+}
+
+const DATE = '2026-10-01T00:00:00Z';
+const SOURCE = { author: 'Source author', date: DATE };
+const CLEARED = {
+  exported: { author: null, date: null, blocks: '[]' },
+  listed: { author: '', date: '', body: '[]' },
+};
+const edited = (author: string, text: string) => ({
+  exported: { author, date: DATE, blocks: expect.stringContaining(text) },
+  listed: { author, date: DATE, body: JSON.stringify(text) },
+});
+const UNTOUCHED = {
+  exported: { ...SOURCE, blocks: expect.stringContaining('Source comment') },
+  listed: { ...SOURCE, body: expect.stringContaining('Source comment') },
+};
+
+for (const [name, edit, expected] of [
+  ['untouched', () => {}, UNTOUCHED],
+  ['cleared', (worker: YrsSession) => setComment(worker, '', null), CLEARED],
+  ['edited', (worker: YrsSession) => setComment(worker, 'Worker author', 'Worker body'), edited('Worker author', 'Worker body')],
+] as const) {
+  test(`comment baseline reads ${name} worker comments as the worker left them`, async () => {
     const bytes = synthetic();
     const worker = session(97101).session;
     const host = worker.openDocx(bytes, true);
-    setComment(worker, authored ? 'Worker author' : '', authored ? 'Worker body' : null);
+    edit(worker);
     const { baseline, bootstrapped } = pair(bytes, worker, host);
-    compareReads(baseline.session, bootstrapped.session);
-    expect(withoutVersion(bootstrapped.session.exportStructured({ revisionView: 'markup', stories: ['comments'] }))).toEqual(
-      withoutVersion(baseline.session.exportStructured({ revisionView: 'markup', stories: ['comments'] }))
-    );
-    await compareBytes(baseline, bootstrapped, host);
-    if (!authored) {
-      const result = bootstrapped.session.exportStructured({ revisionView: 'markup', stories: ['comments'] });
-      expect(result.ok).toBe(true);
-      if (result.ok) expect(result.content.stories[0]!.comment?.author).toBe('Source author');
+    const both = async (comment: ReturnType<typeof readComment>) => {
+      for (const peer of [baseline.session, bootstrapped.session]) expect(readComment(peer)).toEqual(comment);
+      compareReads(baseline.session, bootstrapped.session);
+      await compareBytes(baseline, bootstrapped, host);
+    };
+    expect(readComment(worker)).toEqual(expected);
+    await both(expected);
+    const { bytes: docx } = await saveYrsDocx(bootstrapped.session);
+    expect(writtenComment(docx)).toEqual({ author: expected.listed.author, date: expected.listed.date || undefined });
+    const saved = session(97103).session;
+    saved.openDocx(docx, true);
+    const [reopened] = saved.listComments();
+    expect([reopened!.author, reopened!.date]).toEqual([expected.listed.author, expected.listed.date]);
+    for (const [author, body, comment] of [
+      ['Peer author', 'Peer body', edited('Peer author', 'Peer body')],
+      ['', null, CLEARED],
+    ] as const) {
+      for (const peer of [baseline.session, bootstrapped.session]) {
+        setComment(peer, author, body);
+        peer.loadState(worker.encodeState());
+      }
+      await both(comment);
     }
-    for (const peer of [baseline.session, bootstrapped.session]) {
-      setComment(peer, 'Peer author', 'Peer body');
-      peer.loadState(worker.encodeState());
-    }
-    compareReads(baseline.session, bootstrapped.session);
-    expect(withoutVersion(bootstrapped.session.exportStructured({ revisionView: 'markup', stories: ['comments'] }))).toEqual(
-      withoutVersion(baseline.session.exportStructured({ revisionView: 'markup', stories: ['comments'] }))
-    );
-    for (const peer of [baseline.session, bootstrapped.session]) {
-      setComment(peer, '', null);
-      peer.loadState(worker.encodeState());
-    }
-    compareReads(baseline.session, bootstrapped.session);
-    const baselineResult = baseline.session.exportStructured({ revisionView: 'markup', stories: ['comments'] });
-    const result = bootstrapped.session.exportStructured({ revisionView: 'markup', stories: ['comments'] });
-    expect(withoutVersion(result)).toEqual(withoutVersion(baselineResult));
-    expect(baselineResult.ok).toBe(true);
-    if (baselineResult.ok) expect(baselineResult.content.stories[0]!.comment?.author).toBeNull();
-    expect(result.ok).toBe(true);
-    if (result.ok) expect(result.content.stories[0]!.comment?.author).toBeNull();
-    await compareBytes(baseline, bootstrapped, host);
   });
 }
+
+test('comment baseline reads the source through placeholders seeded without metadata', async () => {
+  const bytes = synthetic();
+  const worker = session(97101).session;
+  const host = worker.openDocx(bytes, true);
+  const older = session(97104).session;
+  documentToYrs(older, await parseDocx(bytes.slice().buffer, { preloadFonts: false }));
+  const { baseline, bootstrapped } = pair(bytes, worker, host, {}, older.encodeState());
+  for (const peer of [baseline.session, bootstrapped.session]) {
+    expect(readComment(peer)).toEqual({ exported: UNTOUCHED.exported, listed: { author: '', date: '', body: 'null' } });
+  }
+  compareReads(baseline.session, bootstrapped.session);
+  await compareBytes(baseline, bootstrapped, host);
+  for (const peer of [baseline.session, bootstrapped.session]) {
+    peer.updateComment('1', { author: '' });
+    peer.loadState(older.encodeState());
+    expect(readComment(peer).exported).toEqual({ ...UNTOUCHED.exported, author: null });
+  }
+});
 
 function snapshot(peer: YrsSession): unknown {
   return {

@@ -8,8 +8,22 @@ const SLOT_SEPARATOR: char = '\0';
 
 impl EditingDoc {
     pub fn style_languages_json(&self) -> String {
+        Value::Object(self.style_language_entries().0).to_string()
+    }
+
+    /// [`Self::style_languages_json`], or `None` when a peer wrote an entry it leaves out or a
+    /// language [`Self::set_style_language`] refuses.
+    pub(crate) fn checked_style_languages_json(&self) -> Option<String> {
+        let (entries, whole) = self.style_language_entries();
+        let valid = |slots: &Value| crate::LanguagePatch::parse(slots).is_ok();
+        (whole && entries.values().all(valid)).then(|| Value::Object(entries).to_string())
+    }
+
+    /// The language slots of each style, and whether every stored entry could be read.
+    fn style_language_entries(&self) -> (JsonMap<String, Value>, bool) {
         let txn = self.yrs_doc().transact();
         let mut entries = JsonMap::new();
+        let mut whole = true;
         if let Some(map) = txn.get_map(STYLE_LANGUAGES) {
             for key in map.keys(&txn) {
                 if key.contains(SLOT_SEPARATOR) {
@@ -19,6 +33,8 @@ impl EditingDoc {
                     .and_then(|json| serde_json::from_str::<JsonMap<String, Value>>(&json).ok())
                 {
                     entries.insert(key.to_owned(), Value::Object(value));
+                } else {
+                    whole = false;
                 }
             }
             for key in map.keys(&txn) {
@@ -26,6 +42,7 @@ impl EditingDoc {
                     continue;
                 };
                 if !matches!(slot, "lang" | "eastAsia" | "bidi") {
+                    whole = false;
                     continue;
                 }
                 if let Some(value) = map_string(&map, &txn, key)
@@ -37,10 +54,12 @@ impl EditingDoc {
                         .as_object_mut()
                         .expect("style language slots are an object")
                         .insert(slot.to_owned(), value);
+                } else {
+                    whole = false;
                 }
             }
         }
-        Value::Object(entries).to_string()
+        (entries, whole)
     }
 
     pub fn set_style_language(

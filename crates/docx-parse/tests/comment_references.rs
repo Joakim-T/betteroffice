@@ -1,7 +1,8 @@
 use docx_parse::document::{DocumentBody, Section};
 use docx_parse::s9::{S9ParseOptions, parse_docx_s9_wire};
 use docx_parse::serializer::{
-    S13SaveOptions, S13SaveRequest, SerializerDeterminism, write_docx_s13,
+    S13PreparedParts, S13SaveOptions, S13SaveRequest, SerializerDeterminism,
+    prepare_docx_s13_parts, write_docx_s13,
 };
 use quick_xml::{Reader, events::Event};
 use serde_json::{Value, json};
@@ -651,4 +652,433 @@ fn a_comment_range_the_model_did_not_load_stays_in_its_paragraph_beside_an_edit_
     let xml = document_xml(&saved);
     assert!(xml.contains(first), "{xml}");
     assert!(xml.contains("OtherX"), "{xml}");
+}
+
+const COMMENTS: &str = "word/comments.xml";
+const EXTENDED: &str = "word/commentsExtended.xml";
+const IDS: &str = "word/commentsIds.xml";
+const EXTENSIBLE: &str = "word/commentsExtensible.xml";
+const FIRST: &str = r#"<w:comment w:id="1" x:keep="one"><w:p w14:paraId="0C000001" x:keep="p"><w:pPr><w:pStyle w:val="CommentText"/></w:pPr><w:r><w:t>First</w:t></w:r></w:p></w:comment>"#;
+const REPLY: &str = r#"<w:comment w:id="2" w:author="Grace" w:date="2025-03-04T05:06:07" w:initials="G" x:keep="two"><w:p w14:paraId="0C000002"><w:r><w:rPr><w:color w:val="FF0000"/></w:rPr><w:t>Reply</w:t></w:r></w:p></w:comment>"#;
+const LAST_HEAD: &str = r#"<w:p w14:paraId="0C000013" x:keep="head"><w:pPr><w:pStyle w:val="StyleA"/></w:pPr><w:r><w:t>Head</w:t></w:r></w:p>"#;
+const LAST_TAIL: &str = r#"<w:p w14:paraId="0C000003"><w:pPr><w:pStyle w:val="StyleB"/></w:pPr><w:r><w:t>Tail</w:t></w:r></w:p>"#;
+const REPLY_ROW: &str =
+    r#"<w15:commentEx w15:paraId="0C000002" w15:paraIdParent="0C000001" w15:done="0"/>"#;
+const REPLY_DATE: &str = r#"<w16cex:commentExtensible w16cex:durableId="3C000002" w16cex:dateUtc="2025-03-04T04:06:07Z"/>"#;
+
+/// The comment parts of a package holding comment 1, its reply 2 and comment 3.
+fn thread_parts() -> [(&'static str, String); 4] {
+    let ids: String = (1..=3)
+        .map(|id| {
+            format!(
+                "<w16cid:commentId w16cid:paraId=\"0C00000{id}\" w16cid:durableId=\"3C00000{id}\"/>"
+            )
+        })
+        .collect();
+    [
+        (
+            COMMENTS,
+            format!(
+                "<w:comments {HEADED_NAMESPACES} xmlns:x=\"urn:x\">{FIRST}{REPLY}<w:comment w:id=\"3\" w:author=\"Ada\">{LAST_HEAD}{LAST_TAIL}</w:comment></w:comments>"
+            ),
+        ),
+        (
+            EXTENDED,
+            format!(
+                "<w15:commentsEx xmlns:w15=\"http://schemas.microsoft.com/office/word/2012/wordml\"><w15:commentEx w15:paraId=\"0C000001\" w15:done=\"0\"/>{REPLY_ROW}<w15:commentEx w15:paraId=\"0C000003\" w15:done=\"1\"/></w15:commentsEx>"
+            ),
+        ),
+        (
+            IDS,
+            format!(
+                "<w16cid:commentsIds xmlns:w16cid=\"http://schemas.microsoft.com/office/word/2016/wordml/cid\">{ids}</w16cid:commentsIds>"
+            ),
+        ),
+        (
+            EXTENSIBLE,
+            format!(
+                "<w16cex:commentsExtensible xmlns:w16cex=\"http://schemas.microsoft.com/office/word/2018/wordml/cex\">{REPLY_DATE}</w16cex:commentsExtensible>"
+            ),
+        ),
+    ]
+}
+
+/// A save of the package holding [`thread_parts`] with `edit` made to its comments.
+fn prepare_thread(edit: impl FnOnce(&mut Vec<Value>)) -> S13PreparedParts {
+    let mut parts = ooxml_opc::unzip_parts(&headed_package(
+        r#"<w:p w14:paraId="00000001"><w:r><w:t>Body</w:t></w:r></w:p>"#,
+    ))
+    .unwrap();
+    for (path, xml) in thread_parts() {
+        match parts.iter_mut().find(|(part, _)| part == path) {
+            Some((_, bytes)) => *bytes = xml.into_bytes(),
+            None => parts.push((path.to_owned(), xml.into_bytes())),
+        }
+    }
+    let original = ooxml_opc::rezip_parts(&parts).unwrap();
+    let mut value = serde_json::to_value(save_request(&original)).unwrap();
+    edit(value["document"]["comments"].as_array_mut().unwrap());
+    let request = serde_json::from_value(value).unwrap();
+    prepare_docx_s13_parts(request, &parts, Some(&original)).unwrap()
+}
+
+/// `path` as `saved` writes it, or as the source holds it.
+fn saved_part(saved: &S13PreparedParts, path: &str) -> String {
+    match saved.written.iter().find(|(part, _)| part == path) {
+        Some((_, bytes)) => String::from_utf8(bytes.clone()).unwrap(),
+        None => source_part(path),
+    }
+}
+
+fn source_part(path: &str) -> String {
+    thread_parts()
+        .into_iter()
+        .find_map(|(part, xml)| (part == path).then_some(xml))
+        .unwrap()
+}
+
+fn plain_body(comment: &mut Value, texts: &[&str]) {
+    let paragraphs: Vec<_> = texts
+        .iter()
+        .map(|text| json!({ "type": "paragraph", "content": [text_run(text)] }))
+        .collect();
+    comment["content"] = json!(paragraphs);
+    comment["blockContent"] = json!([]);
+}
+
+#[test]
+fn unedited_comments_leave_every_comment_part_unwritten() {
+    let saved = prepare_thread(|_| {});
+    for (path, _) in &saved.written {
+        assert!(
+            !path.starts_with("word/comments")
+                && path != "[Content_Types].xml"
+                && !path.ends_with(".rels"),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn comment_metadata_and_status_are_edited_in_place() {
+    let saved = prepare_thread(|comments| {
+        comments[1]["author"] = json!("");
+        comments[1]["date"] = json!("2026-01-02T03:04:05.678Z");
+        comments[1]["done"] = json!(true);
+        comments[1].as_object_mut().unwrap().remove("initials");
+    });
+    assert!(!saved.whole.contains(&COMMENTS.to_owned()));
+    assert_eq!(
+        saved_part(&saved, COMMENTS),
+        source_part(COMMENTS).replace(
+            r#"w:author="Grace" w:date="2025-03-04T05:06:07" w:initials="G""#,
+            r#"w:author="" w:date="2026-01-02T03:04:05Z""#
+        )
+    );
+    assert_eq!(
+        saved_part(&saved, EXTENDED),
+        source_part(EXTENDED).replace(REPLY_ROW, &REPLY_ROW.replace("done=\"0\"", "done=\"1\""))
+    );
+    assert_eq!(saved_part(&saved, IDS), source_part(IDS));
+    assert_eq!(
+        saved_part(&saved, EXTENSIBLE),
+        source_part(EXTENSIBLE).replace("2025-03-04T04:06:07Z", "2026-01-02T03:04:05Z")
+    );
+}
+
+#[test]
+fn a_detached_reply_only_loses_its_parent() {
+    let saved = prepare_thread(|comments| {
+        comments[1].as_object_mut().unwrap().remove("parentId");
+    });
+    assert!(!saved.whole.contains(&COMMENTS.to_owned()));
+    let row = REPLY_ROW.replace(" w15:paraIdParent=\"0C000001\"", "");
+    assert_eq!(
+        saved_part(&saved, EXTENDED),
+        source_part(EXTENDED).replace(REPLY_ROW, &row)
+    );
+    for path in [COMMENTS, IDS, EXTENSIBLE] {
+        assert_eq!(saved_part(&saved, path), source_part(path));
+    }
+}
+
+#[test]
+fn a_replaced_comment_body_keeps_its_untouched_paragraphs_and_their_own_styles() {
+    let saved = prepare_thread(|comments| {
+        comments[2]["content"][1] = json!({ "type": "paragraph", "content": [text_run("New")] });
+        comments[2]["blockContent"] = json!([]);
+    });
+    assert!(!saved.whole.contains(&COMMENTS.to_owned()));
+    assert_eq!(
+        saved_part(&saved, COMMENTS),
+        source_part(COMMENTS).replace("<w:t>Tail</w:t>", "<w:t>New</w:t>")
+    );
+
+    let ambiguous = prepare_thread(|comments| plain_body(&mut comments[2], &["a", "b", "c"]));
+    assert!(ambiguous.whole.contains(&COMMENTS.to_owned()));
+    let formatted = prepare_thread(|comments| plain_body(&mut comments[1], &["plain"]));
+    assert!(formatted.whole.contains(&COMMENTS.to_owned()));
+}
+
+#[test]
+fn deleted_comments_take_only_their_own_markup_and_rows() {
+    let saved = prepare_thread(|comments| {
+        comments.pop();
+        comments.remove(0);
+        comments[0].as_object_mut().unwrap().remove("parentId");
+    });
+    assert!(!saved.whole.contains(&COMMENTS.to_owned()));
+    let comments = saved_part(&saved, COMMENTS);
+    assert!(comments.contains(REPLY), "{comments}");
+    assert_eq!(comments.matches("<w:comment ").count(), 1, "{comments}");
+    let extended = saved_part(&saved, EXTENDED);
+    let row = REPLY_ROW.replace(" w15:paraIdParent=\"0C000001\"", "");
+    assert!(extended.contains(&row), "{extended}");
+    assert_eq!(extended.matches("commentEx ").count(), 1, "{extended}");
+    let ids = saved_part(&saved, IDS);
+    assert!(ids.contains("3C000002"), "{ids}");
+    assert_eq!(ids.matches("commentId ").count(), 1, "{ids}");
+    assert_eq!(saved_part(&saved, EXTENSIBLE), source_part(EXTENSIBLE));
+
+    let emptied = prepare_thread(Vec::clear);
+    assert!(!emptied.whole.contains(&COMMENTS.to_owned()));
+    for path in [COMMENTS, EXTENDED, IDS, EXTENSIBLE] {
+        let xml = saved_part(&emptied, path);
+        assert!(xml.ends_with(&format!("></{}>", root_name(&xml))), "{xml}");
+    }
+}
+
+fn root_name(xml: &str) -> &str {
+    xml[1..].split(' ').next().unwrap()
+}
+
+#[test]
+fn a_new_comment_keeps_the_ids_it_is_given_and_every_source_row() {
+    let saved = prepare_thread(|comments| {
+        let mut added = comments[1].clone();
+        added["id"] = json!(9);
+        added["paraId"] = json!("0C000009");
+        added["durableId"] = json!("3C000009");
+        added.as_object_mut().unwrap().remove("parentId");
+        plain_body(&mut added, &["Added"]);
+        comments.push(added);
+    });
+    assert!(!saved.whole.contains(&COMMENTS.to_owned()));
+    for path in [COMMENTS, EXTENDED, IDS, EXTENSIBLE] {
+        let source = source_part(path);
+        let kept = &source[..source.rfind("</").unwrap()];
+        let xml = saved_part(&saved, path);
+        assert!(xml.starts_with(kept) && xml.len() > source.len(), "{xml}");
+    }
+    assert!(saved_part(&saved, COMMENTS).contains(r#"w14:paraId="0C000009""#));
+    assert!(saved_part(&saved, EXTENDED).contains(r#"w15:paraId="0C000009""#));
+    assert!(
+        saved_part(&saved, IDS).contains(r#"w16cid:paraId="0C000009" w16cid:durableId="3C000009""#)
+    );
+}
+
+#[test]
+fn reordered_comments_are_reported_as_written_whole() {
+    let saved = prepare_thread(|comments| comments.swap(0, 2));
+    assert!(saved.whole.contains(&COMMENTS.to_owned()));
+}
+
+#[test]
+fn a_comment_edit_planned_as_source_bytes_is_refused() {
+    let original = headed_package(r#"<w:p w14:paraId="00000001"><w:r><w:t>Body</w:t></w:r></w:p>"#);
+    let parts = ooxml_opc::unzip_parts(&original).unwrap();
+    let save = |author: &str| {
+        let mut value = serde_json::to_value(save_request(&original)).unwrap();
+        value["document"]["comments"][0]["author"] = json!(author);
+        value["paragraphIds"] = json!({ "patchedParts": [{ "part": COMMENTS, "paraIds": [] }] });
+        prepare_docx_s13_parts(serde_json::from_value(value).unwrap(), &parts, None)
+    };
+    save("Grace").unwrap();
+    let error = save("Ada").unwrap_err().to_string();
+    assert!(error.contains("planned as its source bytes"), "{error}");
+}
+
+#[test]
+fn a_comment_range_added_across_two_edited_paragraphs_is_spliced() {
+    let original = headed_package(concat!(
+        r#"<w:p w14:paraId="00000001"><w:r><w:t>First</w:t></w:r></w:p>"#,
+        r#"<w:p w14:paraId="00000002"><w:r><w:t>Other</w:t></w:r></w:p>"#
+    ));
+    let mut request = spliced_request(&original, |value| {
+        let content = &mut value["document"]["content"];
+        content[0]["content"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({ "type": "commentRangeStart", "id": 7 }));
+        content[1]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "type": "commentRangeEnd", "id": 7 }));
+    });
+    request.paragraph_ids.as_mut().unwrap().spliced_parts[0].changed = vec![0, 1];
+    let parts = ooxml_opc::unzip_parts(&original).unwrap();
+    let saved = prepare_docx_s13_parts(request, &parts, Some(&original)).unwrap();
+    assert!(!saved.whole.contains(&"word/document.xml".to_owned()));
+    let (_, bytes) = saved
+        .written
+        .iter()
+        .find(|(path, _)| path == "word/document.xml")
+        .unwrap();
+    let xml = std::str::from_utf8(bytes).unwrap();
+    for marker in ["commentRangeStart", "commentRangeEnd", "commentReference"] {
+        let tag = format!("<w:{marker} w:id=\"7\"/>");
+        assert_eq!(xml.matches(&tag).count(), 1, "{xml}");
+    }
+}
+
+/// A native save of one glowing paragraph with a comment range put around its middle word by
+/// `edit`, and the paragraph's source content.
+fn save_marked_glow(edit: impl FnOnce(&mut Value)) -> Result<String, String> {
+    let original = headed_package(concat!(
+        r#"<w:p w14:paraId="00000001"><w:r><w:t>First</w:t></w:r></w:p>"#,
+        r#"<w:p w14:paraId="00000002"><w:r><w:rPr><w:b/><w14:glow w14:rad="63500"/></w:rPr>"#,
+        r#"<w:t>one two three</w:t></w:r></w:p>"#
+    ));
+    let request = spliced_request(&original, |value| {
+        let paragraph = &mut value["document"]["content"][1];
+        let run = paragraph["content"][0].clone();
+        let piece = |text: &str| {
+            let mut run = run.clone();
+            run["content"][0]["text"] = json!(text);
+            run
+        };
+        paragraph["content"] = json!([
+            piece("one "),
+            { "type": "commentRangeStart", "id": 7 },
+            piece("two"),
+            { "type": "commentRangeEnd", "id": 7 },
+            piece(" three")
+        ]);
+        edit(paragraph);
+    });
+    let parts = ooxml_opc::unzip_parts(&original).unwrap();
+    let saved = prepare_docx_s13_parts(request, &parts, Some(&original))
+        .map_err(|error| error.to_string())?;
+    let (_, bytes) = saved
+        .written
+        .into_iter()
+        .find(|(path, _)| path == "word/document.xml")
+        .unwrap();
+    Ok(String::from_utf8(bytes).unwrap())
+}
+
+#[test]
+fn a_new_comment_range_keeps_text_effects_the_model_lacks() {
+    let xml = save_marked_glow(|_| {}).unwrap();
+    let glow = r#"<w:rPr><w:b/><w14:glow w14:rad="63500"/></w:rPr>"#;
+    let run = |text: &str| {
+        let space = if text.trim() == text {
+            ""
+        } else {
+            " xml:space=\"preserve\""
+        };
+        format!("<w:r>{glow}<w:t{space}>{text}</w:t></w:r>")
+    };
+    let start = r#"<w:commentRangeStart w:id="7"/>"#;
+    let end = r#"<w:commentRangeEnd w:id="7"/>"#;
+    let head = format!("{}{start}{}{end}", run("one "), run("two"));
+    assert!(xml.contains(&head), "{xml}");
+    assert!(xml.contains(&run(" three")), "{xml}");
+    assert_eq!(xml.matches(r#"<w:commentReference w:id="7"/>"#).count(), 1);
+}
+
+#[test]
+fn a_comment_range_beside_another_edit_is_refused_when_it_would_drop_text_effects() {
+    let error = save_marked_glow(|paragraph| replace_text(paragraph, "two", "2")).unwrap_err();
+    assert!(
+        error.contains("would drop") && error.contains("w14:glow"),
+        "{error}"
+    );
+}
+
+#[test]
+fn deleting_the_last_comment_of_a_part_no_splice_reads_leaves_a_valid_part() {
+    let mut parts = ooxml_opc::unzip_parts(&headed_package(
+        r#"<w:p w14:paraId="00000001"><w:r><w:t>Body</w:t></w:r></w:p>"#,
+    ))
+    .unwrap();
+    let (_, bytes) = parts.iter_mut().find(|(path, _)| path == COMMENTS).unwrap();
+    *bytes = HEADED_COMMENTS
+        .replace("</w:comments>", "<!-- end --></w:comments>")
+        .into_bytes();
+    let original = ooxml_opc::rezip_parts(&parts).unwrap();
+    let mut request = save_request(&original);
+    request.document.comments.as_mut().unwrap().clear();
+    let saved = write_docx_s13(request.clone(), &original).unwrap();
+    assert!(element_ids(&saved, COMMENTS, b"w:comment").is_empty());
+    let written = ooxml_opc::unzip_parts(&saved).unwrap();
+    let (_, xml) = written.iter().find(|(path, _)| path == COMMENTS).unwrap();
+    assert!(docx_parse::xml::reads_as_written(xml));
+    assert!(
+        save_request(&saved)
+            .document
+            .comments
+            .unwrap_or_default()
+            .is_empty()
+    );
+    let prepared = prepare_docx_s13_parts(request, &parts, Some(&original)).unwrap();
+    assert!(prepared.whole.contains(&COMMENTS.to_owned()));
+}
+
+#[test]
+fn a_source_comment_without_a_paragraph_id_takes_the_one_it_is_given() {
+    let original = headed_package(r#"<w:p w14:paraId="00000001"><w:r><w:t>Body</w:t></w:r></w:p>"#);
+    let parts = ooxml_opc::unzip_parts(&original).unwrap();
+    let save = |para_id: &str, planned: Value| {
+        let mut value = serde_json::to_value(save_request(&original)).unwrap();
+        value["document"]["comments"][0]["paraId"] = json!(para_id);
+        value["paragraphIds"] = json!({ "patchedParts": planned });
+        prepare_docx_s13_parts(serde_json::from_value(value).unwrap(), &parts, None)
+    };
+    let saved = save("0C0000AA", json!([])).unwrap();
+    assert!(!saved.whole.contains(&COMMENTS.to_owned()));
+    let xml = saved_part(&saved, COMMENTS);
+    assert_eq!(xml.matches(r#" w14:paraId="0C0000AA""#).count(), 1, "{xml}");
+    let (before, after) = HEADED_COMMENTS.split_once("<w:p>").unwrap();
+    assert!(xml.starts_with(before) && xml.ends_with(after), "{xml}");
+    for (path, _) in &saved.written {
+        assert!(
+            path == COMMENTS || !path.starts_with("word/comments"),
+            "{path}"
+        );
+    }
+
+    assert!(
+        save("not an id", json!([]))
+            .unwrap()
+            .whole
+            .contains(&COMMENTS.to_owned())
+    );
+    let planned = json!([{ "part": COMMENTS, "paraIds": [] }]);
+    let error = save("0C0000AA", planned).unwrap_err().to_string();
+    assert!(error.contains("planned as its source bytes"), "{error}");
+}
+
+#[test]
+fn a_paragraph_id_another_comment_holds_is_not_given_twice() {
+    let source = thread_parts()[0]
+        .1
+        .replacen(r#" w14:paraId="0C000001""#, "", 1);
+    let mut parts = ooxml_opc::unzip_parts(&headed_package(
+        r#"<w:p w14:paraId="00000001"><w:r><w:t>Body</w:t></w:r></w:p>"#,
+    ))
+    .unwrap();
+    let (_, bytes) = parts.iter_mut().find(|(path, _)| path == COMMENTS).unwrap();
+    *bytes = source.into_bytes();
+    let original = ooxml_opc::rezip_parts(&parts).unwrap();
+    for (para_id, refused) in [("0C000001", false), ("0C000002", true)] {
+        let mut request = save_request(&original);
+        request.document.comments.as_mut().unwrap()[0].para_id = Some(para_id.to_owned());
+        let saved = prepare_docx_s13_parts(request, &parts, Some(&original)).unwrap();
+        assert_eq!(
+            saved.whole.contains(&COMMENTS.to_owned()),
+            refused,
+            "{para_id}"
+        );
+    }
 }

@@ -595,7 +595,7 @@ describe('comment threads', () => {
   it('hydrates imported unanchored replies and saves without comment edits unchanged', async () => {
     const parts = new Map(Object.entries(unzipContainer(docx())));
     parts.set('word/comments.xml', toBytes(new TextDecoder().decode(parts.get('word/comments.xml'))
-      .replace('</w:comments>', '<w:comment w:id="2" w:author="Editor" w:date="2026-10-01T00:00:00Z"><w:p w14:paraId="0D000002">' + t('Reply') + '</w:p></w:comment></w:comments>')));
+      .replace('</w:comments>', '<w:comment w:id="2" w:author="Editor" w:date="2026-10-01T00:00:00Z"><w:p w14:paraId="0D000002">' + '<w:r><w:rPr><w:rFonts w:asciiTheme="minorHAnsi"/></w:rPr><w:t>Reply</w:t></w:r></w:p></w:comment></w:comments>')));
     parts.set('word/commentsExtended.xml', toBytes('<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"><w15:commentEx w15:paraId="0D000001" w15:done="1"/><w15:commentEx w15:paraId="0D000002" w15:paraIdParent="0D000001"/></w15:commentsEx>'));
     const bytes = new Uint8Array(rezipPartsToArrayBuffer(parts));
     const session = await open(bytes, 91200);
@@ -605,6 +605,8 @@ describe('comment threads', () => {
     ]);
     const saved = unzipContainer((await saveYrsDocx(session, { updateModifiedDate: false })).bytes);
     for (const [path, original] of parts) expect([path, saved[path]]).toEqual([path, original]);
+    const parsed = session.materializeDocx()!.package.document.comments!;
+    expect(session.listComments().map(comment => comment.body)).toEqual(parsed.map(comment => comment.blockContent));
     const fork = await createYrsSession({ clientId: 91201 });
     sessions.push(fork);
     fork.openDocx(bytes, false);
@@ -612,12 +614,27 @@ describe('comment threads', () => {
     try {
       resident.openDocx(bytes);
       expect(resident.listComments()).toEqual(session.listComments());
-      fork.loadState(resident.encodeState());
+      const state = resident.encodeState();
+      resident.initializeComments();
+      expect(resident.encodeState()).toEqual(state);
+      fork.loadState(state);
       expect(fork.listComments()).toEqual(session.listComments());
     } finally { resident.destroy(); }
+    const untouched = unzipContainer((await saveYrsDocx(fork, { updateModifiedDate: false })).bytes);
+    for (const [path, original] of parts) expect([path, untouched[path]]).toEqual([path, original]);
     fork.updateComment('1', { done: false });
-    const reopened = await open((await saveYrsDocx(fork)).bytes, 91202);
-    expect(reopened.listComments().find(comment => comment.id === '1')?.done).toBe(false);
+    fork.updateComment('2', { date: '' });
+    const recovered = await createYrsSession({ clientId: 91203 });
+    sessions.push(recovered);
+    recovered.openDocx(bytes, false);
+    recovered.loadState(fork.encodeState());
+    for (const replica of [fork, recovered]) {
+      const reopened = await open((await saveYrsDocx(replica)).bytes, 91202);
+      expect(reopened.listComments()).toEqual([
+        expect.objectContaining({ id: '1', author: 'Reviewer', done: false, parentId: null }),
+        expect.objectContaining({ id: '2', author: 'Editor', date: '', parentId: '1' }),
+      ]);
+    }
   });
 
   it('saves reply markers and parent ids, resolves and reopens without changing source fragments', async () => {

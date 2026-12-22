@@ -76,7 +76,7 @@ fn a_suggesting_edit_is_refused_and_changes_nothing() {
     assert!(
         matches!(
             refusal,
-            Error::SessionSave(SessionSaveError::Unsupported(Unsupported::Comments))
+            Error::SessionSave(SessionSaveError::Unsupported(Unsupported::WholePart { .. }))
         ),
         "{refusal:?}"
     );

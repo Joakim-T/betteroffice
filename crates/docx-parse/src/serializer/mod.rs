@@ -46,6 +46,11 @@ pub use paragraph_ids::{
 };
 #[doc(hidden)]
 pub use paragraph_patch::ParagraphPatchSource;
+#[doc(hidden)]
+pub use paragraph_patch::created_lists::{
+    CreatedList, DefinitionKind, DefinitionPart, definition_part, free_list_ids,
+    numbering_content_type, numbering_with_lists,
+};
 pub use paragraph_patch::language::patch_style_languages;
 pub use parts::{
     CommentParaInfo, serialize_comments_extended_part, serialize_comments_extensible_part,
@@ -64,9 +69,11 @@ pub use s10::{
 pub use s11::{S11SerializeRequest, S11SerializeResponse, serialize_s11_wire};
 pub use s12::{S12SerializeRequest, S12SerializeResponse, serialize_s12_wire};
 pub use s13::{
-    S13SaveOptions, S13SaveRequest, S13SelectiveSave, S13SourceParagraph, S13SourceParagraphs,
-    build_patched_document_xml, element_span, update_core_properties, write_docx_s13,
-    write_docx_s13_parts, write_docx_s13_parts_with_report, write_docx_s13_with_warnings,
+    S13PreparedParts, S13SaveOptions, S13SaveRequest, S13SelectiveSave, S13SourceParagraph,
+    S13SourceParagraphs, build_patched_document_xml, check_written_xml, check_xml_characters,
+    element_span, prepare_docx_s13_parts, read_written_body, read_written_package,
+    update_core_properties, write_docx_s13, write_docx_s13_parts, write_docx_s13_parts_with_report,
+    write_docx_s13_with_warnings,
 };
 pub use sdt::{serialize_block_content, serialize_block_sdt};
 pub use section::serialize_section_properties;

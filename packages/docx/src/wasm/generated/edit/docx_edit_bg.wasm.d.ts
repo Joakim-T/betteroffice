@@ -202,6 +202,7 @@ export const editsession_revision_ids_at: (a: number, b: number, c: number, d: n
 export const editsession_revision_stamps_json: (a: number, b: number, c: number) => [number, number, number, number];
 export const editsession_run_inheritance: (a: number, b: number, c: number) => [number, number, number];
 export const editsession_save_docx_native: (a: number) => [number, number, number, number];
+export const editsession_save_docx_native_with_report: (a: number) => [number, number, number];
 export const editsession_search_text: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
 export const editsession_section_margins_json: (a: number) => [number, number];
 export const editsession_section_save_plan_json: (a: number, b: number, c: number) => [number, number, number, number];

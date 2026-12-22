@@ -31,6 +31,7 @@ mod metadata;
 mod open;
 mod raw;
 mod reads;
+pub mod recovery;
 mod review;
 mod selection;
 mod tables;
@@ -128,6 +129,7 @@ pub struct EditSessionCore {
     media_tokens: Cell<bool>,
     /// The last content-control targets answer, while it still holds.
     pub(crate) control_targets: RefCell<Option<controls::ControlTargets>>,
+    recovery: RefCell<Option<recovery::RecoveryState>>,
 }
 
 impl Drop for EditSessionCore {
@@ -164,6 +166,7 @@ impl EditSessionCore {
             compared: RefCell::new(None),
             media_tokens: Cell::new(false),
             control_targets: RefCell::new(None),
+            recovery: RefCell::new(None),
         };
         session.engine.doc().rotate_version(host.entropy());
         session

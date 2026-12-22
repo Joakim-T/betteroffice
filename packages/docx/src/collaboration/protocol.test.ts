@@ -16,6 +16,7 @@ import {
   encodeSyncStep2,
   encodeUpdate,
   CHUNKED_SYNC_CLIENT,
+  COMMENT_SEED_CLIENT,
   encodeVarUint,
   holdsOpenSyncClient,
   OPEN_SYNC_CLIENT,
@@ -376,7 +377,7 @@ describe('sync request entries', () => {
 
   it('refuses the reserved client ids', () => {
     expect(requireUnreservedClientId(OPEN_SYNC_CLIENT - 1)).toBe(OPEN_SYNC_CLIENT - 1);
-    for (const client of [OPEN_SYNC_CLIENT, CHUNKED_SYNC_CLIENT]) {
+    for (const client of [OPEN_SYNC_CLIENT, CHUNKED_SYNC_CLIENT, COMMENT_SEED_CLIENT]) {
       expect(() => requireUnreservedClientId(client)).toThrow(RangeError);
     }
   });

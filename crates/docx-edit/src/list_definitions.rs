@@ -147,6 +147,22 @@ fn created_key(values: &BTreeMap<String, Any>) -> Option<&str> {
     (map_number(num_pr, "numId") == Some(recorded)).then_some(key.as_ref())
 }
 
+/// Gives the `numPr` of `values` the numId `saved` has for the created definition it names, as the
+/// file holding that definition spells it.
+pub(crate) fn name_saved_list(
+    values: &mut BTreeMap<String, Any>,
+    saved: impl Fn(&str) -> Option<u32>,
+) {
+    let Some(num_id) = created_key(values).and_then(saved) else {
+        return;
+    };
+    if let Some(Any::Map(num_pr)) = values.get("numPr") {
+        let mut num_pr = (**num_pr).clone();
+        num_pr.insert("numId".to_owned(), Any::Number(num_id.into()));
+        values.insert("numPr".to_owned(), Any::from(num_pr));
+    }
+}
+
 pub(crate) fn is_numbering_off(num_pr: &serde_json::Value) -> bool {
     num_pr.get("numId").and_then(serde_json::Value::as_f64) == Some(0.0)
 }

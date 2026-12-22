@@ -237,28 +237,44 @@ fn structural_and_formatting_edits_keep_unknown_markup() {
 }
 
 #[test]
-fn refuses_a_header_edit() {
-    let session = open(&package(&body()));
-    let header = session
-        .story_ids()
-        .into_iter()
-        .find(|id| id.starts_with("hf:"))
-        .unwrap();
-    let paragraph = key(&session, &header, "Header");
-    session
-        .insert_text(&header, &paragraph, 0, "New ", None, None)
-        .unwrap();
-    assert_eq!(
-        refusal(&session),
-        Unsupported::Part {
-            part: "word/header1.xml".to_owned()
+fn typing_in_a_header_changes_only_that_paragraph_of_its_part() {
+    const PART: &str = "word/header1.xml";
+    let page = r#"<w:p w14:paraId="1A000008"><w:r><w:t xml:space="preserve">Page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>2</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#;
+    let shape = format!(r#"<w:p w14:paraId="1A000007">{ALTERNATE}</w:p>"#);
+    let mut source = parts(&package(&body()));
+    let xml = String::from_utf8(source.remove(PART).unwrap()).unwrap();
+    let xml = xml.replace("</w:hdr>", &format!("{shape}{page}</w:hdr>"));
+    source.insert(PART.to_owned(), xml.clone().into_bytes());
+    let bytes = ooxml_opc::rezip_parts(&source.clone().into_iter().collect::<Vec<_>>()).unwrap();
+
+    for (prefix, untouched) in [("Header", page), ("Page", HEADER)] {
+        let session = open(&bytes);
+        let paragraph = key(&session, "hf:rIdHeader", prefix);
+        session
+            .insert_text("hf:rIdHeader", &paragraph, 0, "New ", None, None)
+            .unwrap();
+        let saved = save(&session);
+        assert_eq!(saved.report.changed_parts, [PART], "{prefix}");
+        assert!(saved.report.structure_dropped.is_empty(), "{prefix}");
+        let mut after = parts(&saved.bytes);
+        let written = String::from_utf8(after[PART].clone()).unwrap();
+        assert!(written.contains(&format!(">New {prefix}")), "{written}");
+        for kept in [untouched, shape.as_str(), r#"w:dirty="true""#] {
+            assert!(written.contains(kept), "{prefix}: {written}");
         }
-    );
+        let census = |parts: &BTreeMap<String, Vec<u8>>| {
+            element_census(&parts.clone().into_iter().collect::<Vec<_>>()).unwrap()
+        };
+        assert_eq!(losses(&census(&source), &census(&after)), vec![]);
+        after.insert(PART.to_owned(), xml.clone().into_bytes());
+        assert_eq!(after, source, "{prefix}");
+    }
 }
 
 #[test]
-fn refuses_comments() {
-    let session = open(&package(&body()));
+fn saves_the_first_comment_of_a_package() {
+    let source = package(&body());
+    let session = open(&source);
     let alpha = key(&session, "body", "Alpha");
     let range = serde_json::json!([{
         "story": "body",
@@ -275,11 +291,48 @@ fn refuses_comments() {
             "\"Note\"",
         )
         .unwrap();
-    assert_eq!(refusal(&session), Unsupported::Comments);
+    let saved = save(&session);
+    let (before, after) = (parts(&source), parts(&saved.bytes));
+    for part in ["_rels/.rels", "word/header1.xml"] {
+        assert_eq!(after[part], before[part], "{part}");
+    }
+    let text = |part: &str| String::from_utf8(after[part].clone()).unwrap();
+    assert!(text("[Content_Types].xml").contains(r#"PartName="/word/comments.xml""#));
+    let links = text("word/_rels/document.xml.rels");
+    assert!(links.contains("rIdHeader") && links.contains(r#"Target="comments.xml""#));
+    assert!(text("word/comments.xml").contains("Note"));
+
+    let xml = text("word/document.xml");
+    let (original, first) = (document_xml(&source), "</w:p>");
+    let kept = original.split_once(first).unwrap().1;
+    let (commented, rest) = xml.split_once(first).unwrap();
+    assert_eq!(rest, kept, "only the commented paragraph changes");
+    let at = |marker: &str| {
+        assert_eq!(
+            commented.matches(marker).count(),
+            1,
+            "{marker}: {commented}"
+        );
+        commented.find(marker).unwrap()
+    };
+    let start = at("<w:commentRangeStart ");
+    let (end, reference) = (at("<w:commentRangeEnd "), at("<w:commentReference "));
+    assert!(start < at("Alpha") && at("Alpha") < end && end < reference);
+
+    let reopened = open(&saved.bytes);
+    let comments = |session: &EditSessionCore| -> Value {
+        serde_json::from_str(&session.list_comments().unwrap()).unwrap()
+    };
+    let (held, read) = (comments(&session), comments(&reopened));
+    assert_eq!(read.as_array().unwrap().len(), 1);
+    for field in ["author", "date", "done", "parentId", "ranges"] {
+        assert_eq!(read[0][field], held[0][field], "{field}");
+    }
+    assert_eq!(save(&reopened).bytes, saved.bytes);
 }
 
 #[test]
-fn refuses_an_edit_inside_a_table_cell() {
+fn saves_plain_text_and_then_a_suggestion_inside_a_table_cell() {
     let table = r#"<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p w14:paraId="1A000010"><w:r><w:t>Cell text</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
     let session = open(&package(&format!("{}{table}", body())));
     let cell = session
@@ -297,10 +350,44 @@ fn refuses_an_edit_inside_a_table_cell() {
     session
         .insert_text(&cell, &paragraph, 0, "New ", None, None)
         .unwrap();
-    assert!(matches!(
-        session.save_docx(&SessionSaveOptions::default()),
-        Err(SessionSaveError::Unsupported(_))
-    ));
+    let saved = save(&session);
+    assert_eq!(saved.report.changed_parts, ["word/document.xml"]);
+    let edited = table.replace("Cell text", "New Cell text");
+    assert_eq!(
+        document_xml(&saved.bytes),
+        document_xml(&package(&format!("{}{edited}", body())))
+    );
+
+    let (author, date) = suggesting();
+    session
+        .insert_text(&cell, &paragraph, 0, "Maybe ", author, date)
+        .unwrap();
+    let saved = save(&session);
+    let xml = document_xml(&saved.bytes);
+    assert!(xml.contains(&body()), "{xml}");
+    assert!(xml.contains("<w:ins ") && xml.contains(">Maybe <"), "{xml}");
+    key(&open(&saved.bytes), &cell, "Maybe New Cell text");
+}
+
+#[test]
+fn saves_plain_text_in_a_section_end_and_refuses_a_suggestion_there() {
+    let end = r#"<w:p w14:paraId="1A000012"><w:pPr><w:sectPr><w:type w:val="nextPage"/><w:pgSz w:w="15840" w:h="12240"/></w:sectPr></w:pPr><w:r><w:t>Section end</w:t></w:r></w:p>"#;
+    let session = open(&package(&format!("{end}{}", body())));
+    let paragraph = key(&session, "body", "Section");
+    session
+        .insert_text("body", &paragraph, 0, "New ", None, None)
+        .unwrap();
+    let edited = end.replace("Section end", "New Section end");
+    assert_eq!(
+        document_xml(&save(&session).bytes),
+        document_xml(&package(&format!("{edited}{}", body())))
+    );
+
+    let (author, date) = suggesting();
+    session
+        .insert_text("body", &paragraph, 0, "Maybe ", author, date)
+        .unwrap();
+    assert_eq!(refusal(&session), Unsupported::Sections);
 }
 
 const TWO_CELL_TABLE: &str = r#"<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p w14:paraId="1A000010"><w:r><w:t>Cell one</w:t></w:r></w:p><w:p w14:paraId="1A000011"><w:r><w:t>Cell two</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
@@ -315,6 +402,42 @@ fn cell_story(session: &EditSessionCore) -> String {
         .into_iter()
         .find(|id| id != "body" && session.paragraphs(id).unwrap().contains("Cell one"))
         .unwrap()
+}
+
+#[test]
+fn a_page_break_ending_the_paragraph_before_an_edit_is_kept_or_refused() {
+    let broken = r#"<w:p w14:paraId="1A000020"><w:r><w:t>Broken</w:t></w:r><w:r><w:br w:type="page"/></w:r></w:p><w:p w14:paraId="1A000021"><w:r><w:t>After</w:t></w:r></w:p>"#;
+    let source = package(&format!("{}{broken}", body()));
+    let edited = || {
+        let session = open(&source);
+        session
+            .insert_text("body", "1A000021", 3, "x", None, None)
+            .unwrap();
+        session
+    };
+    let saved = save(&edited());
+    assert_eq!(
+        document_xml(&saved.bytes),
+        document_xml(&source).replace(">After<", ">Afxter<")
+    );
+
+    let deleted = edited();
+    deleted
+        .delete_range("body", "1A000021", 0, "1A000021", 1, None, None)
+        .unwrap();
+    refusal(&deleted);
+
+    let added = edited();
+    added
+        .apply_raw_ops(
+            "body",
+            &serde_json::json!([{
+                "op": "insertEmbed", "index": 0, "kind": "pageBreak", "payload": {},
+            }])
+            .to_string(),
+        )
+        .unwrap();
+    refusal(&added);
 }
 
 #[test]
@@ -334,8 +457,9 @@ fn removes_a_body_paragraph_beside_an_untouched_table() {
 }
 
 #[test]
-fn refuses_removing_a_paragraph_inside_a_table_cell() {
-    let session = open(&package(&body_with_table()));
+fn removes_a_paragraph_inside_a_table_cell() {
+    let source = package(&body_with_table());
+    let session = open(&source);
     let cell = cell_story(&session);
     let (one, two) = (
         key(&session, &cell, "Cell one"),
@@ -344,7 +468,20 @@ fn refuses_removing_a_paragraph_inside_a_table_cell() {
     session
         .delete_range(&cell, &one, 8, &two, 8, None, None)
         .unwrap();
-    assert_eq!(refusal(&session), Unsupported::NestedParagraph);
+    let saved = save(&session);
+    let removed = r#"<w:p w14:paraId="1A000011"><w:r><w:t>Cell two</w:t></w:r></w:p>"#;
+    let xml = document_xml(&saved.bytes);
+    assert!(!xml.contains("Cell two"), "{xml}");
+    let (head, tail) = body_with_table().split_once(TWO_CELL_TABLE).map_or_else(
+        || panic!("the table is in the body"),
+        |(head, tail)| (head.to_owned(), tail.to_owned()),
+    );
+    assert!(xml.contains(&head) && xml.contains(&tail), "{xml}");
+    assert!(document_xml(&source).contains(removed));
+    let reopened = open(&saved.bytes);
+    let left: Value = serde_json::from_str(&reopened.paragraphs(&cell).unwrap()).unwrap();
+    assert_eq!(left.as_array().unwrap().len(), 1);
+    assert_eq!(left[0]["text"], "Cell one");
 }
 
 #[test]
@@ -1064,7 +1201,7 @@ fn selective_save(source: &[u8]) -> SessionSaveOptions {
 }
 
 #[test]
-fn selected_save_refuses_to_drop_a_range_boundary_that_default_save_keeps() {
+fn a_range_boundary_beside_an_edit_is_kept_or_refused() {
     let start = r#"<w:permStart w:id="7" w:edGrp="everyone"/>"#;
     let end = r#"<w:permEnd w:id="7"/>"#;
     let comment = |edge: &str| format!(r#"<w:commentRange{edge} w:id="1"/>"#);
@@ -1072,7 +1209,7 @@ fn selected_save_refuses_to_drop_a_range_boundary_that_default_save_keeps() {
     for (body, kept, lost) in [
         (
             format!("<w:p>{beta}{start}{moon}{end}</w:p>"),
-            [start, end],
+            Some([start, end]),
             "w:perm",
         ),
         (
@@ -1081,7 +1218,7 @@ fn selected_save_refuses_to_drop_a_range_boundary_that_default_save_keeps() {
                 comment("Start"),
                 comment("End")
             ),
-            [&comment("Start"), &comment("End")],
+            None,
             "w:commentRange",
         ),
     ] {
@@ -1095,6 +1232,10 @@ fn selected_save_refuses_to_drop_a_range_boundary_that_default_save_keeps() {
             Err(SessionSaveError::Write(message)) => assert!(message.contains(lost), "{message}"),
             other => panic!("expected a refusal, got {other:?}"),
         }
+        let Some(kept) = kept else {
+            assert_eq!(refusal(&session), Unsupported::Comments);
+            continue;
+        };
         let xml = document_xml(&save(&session).bytes);
         assert!(xml.contains("BeXta"));
         assert!(kept.iter().all(|marker| xml.contains(marker)), "{xml}");
@@ -2655,6 +2796,25 @@ fn selective_save_preserves_existing_header_and_unanchored_comments() {
                 .into_bytes(),
         );
         assert_eq!(parts(&saved.bytes), expected);
+
+        let alpha = key(&session, "body", "Alpha");
+        let moved = open(&source);
+        edit_beta(&moved);
+        let range = serde_json::json!([{
+            "story": "body", "startPara": alpha, "startOffset": 0, "endPara": alpha, "endOffset": 5,
+        }]);
+        moved.set_comment_ranges("7", &range.to_string()).unwrap();
+        let host = Host::new(Arc::new(|| 0), Arc::new(|| 7), Arc::new(|| 0.0));
+        let recovered = EditSessionCore::new(8, host);
+        recovered.open_docx(&source, false, None, None).unwrap();
+        recovered.load(&moved.encode_state()).unwrap();
+        for session in [&moved, &recovered] {
+            match session.save_docx(&selective_save(&source)) {
+                Err(SessionSaveError::Unsupported(Unsupported::Comments)) => {}
+                Err(SessionSaveError::Write(message)) => assert_eq!(message, SELECTIVE_DIVERGENCE),
+                other => panic!("a moved anchor was dropped: {other:?}"),
+            }
+        }
 
         if anchored {
             session

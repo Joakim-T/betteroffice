@@ -129,6 +129,20 @@ pub(super) fn assign_projected_revision_ids(
     Ok(assigned)
 }
 
+/// Keeps the ids `parts` hold. No source part holds one that a save assigned, so one found in the
+/// written parts is that revision's.
+pub(super) fn retain_written_revision_ids(
+    ids: &mut BTreeMap<u32, String>,
+    parts: &[(String, Vec<u8>)],
+) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut written = Collected::default();
+    written.reserve_source_ids(parts);
+    ids.retain(|id, _| written.used.contains(id));
+}
+
 #[doc(hidden)]
 pub fn assign_session_revision_ids_with_paths(
     request: &mut S13SaveRequest,
@@ -267,10 +281,30 @@ fn assign(
     Ok(ids)
 }
 
+/// The handle of each session revision, one per revision whichever stories hold it.
 #[derive(Default)]
 pub(crate) struct SaveRevisionIds(BTreeMap<String, u64>);
 
 impl SaveRevisionIds {
+    /// The handles among `placeholders`, those one projection holds.
+    pub(crate) fn held_by(&self, placeholders: &BTreeSet<u64>) -> Self {
+        Self(
+            self.0
+                .iter()
+                .filter(|(_, handle)| placeholders.contains(handle))
+                .map(|(revision, handle)| (revision.clone(), *handle))
+                .collect(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revision(&self, id: f64) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(_, handle)| SAVE_PLACEHOLDER_TAG | **handle == id.to_bits())
+            .map(|(revision, _)| revision.as_str())
+    }
+
     pub(crate) fn placeholder(&mut self, revision_id: &str) -> (u64, f64) {
         let next = self.0.len() as u64 + 1;
         let id = *self.0.entry(revision_id.to_owned()).or_insert(next);

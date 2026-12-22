@@ -16,7 +16,9 @@ use crate::media::build_media_map;
 use crate::notes::{Note, parse_notes};
 use crate::numbering::parse_numbering;
 use crate::paragraph::HexIdAllocator;
-use crate::relationships::{RelationshipMap, parse_relationships};
+use crate::relationships::{
+    RelationshipMap, USUAL_ENDNOTES_PART, USUAL_FOOTNOTES_PART, note_part_path, parse_relationships,
+};
 use crate::settings::parse_settings;
 use crate::smart_art::create_smart_art_context;
 use crate::styles::{StyleMap, parse_style_definitions};
@@ -144,7 +146,7 @@ pub fn parse_docx_s8_projection(data: &[u8]) -> Result<S8Projection, ParseError>
 
     let all_footnotes = parse_note_part(
         &parts,
-        "word/footnotes.xml",
+        &document_path,
         true,
         &document_relationships,
         Some(&theme),
@@ -159,7 +161,7 @@ pub fn parse_docx_s8_projection(data: &[u8]) -> Result<S8Projection, ParseError>
     )?;
     let all_endnotes = parse_note_part(
         &parts,
-        "word/endnotes.xml",
+        &document_path,
         false,
         &document_relationships,
         Some(&theme),
@@ -227,7 +229,7 @@ pub fn parse_docx_s8_projection(data: &[u8]) -> Result<S8Projection, ParseError>
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_note_part(
     parts: &[(String, Vec<u8>)],
-    owner_path: &str,
+    document_path: &str,
     footnotes: bool,
     document_relationships: &RelationshipMap,
     theme: Option<&crate::theme::Theme>,
@@ -240,8 +242,30 @@ pub(crate) fn parse_note_part(
     budget: &mut ParseBudget<'_>,
     ids: &mut HexIdAllocator,
 ) -> Result<Vec<Note>, ParseError> {
-    let Some((path, xml)) = find_part(parts, owner_path) else {
+    let related = note_part_path(
+        parts,
+        document_path,
+        document_relationships.values(),
+        footnotes,
+    );
+    let Some((path, xml)) = related.and_then(|path| find_part(parts, path)) else {
         return Ok(Vec::new());
+    };
+    let usual = if footnotes {
+        USUAL_FOOTNOTES_PART
+    } else {
+        USUAL_ENDNOTES_PART
+    };
+    let document = if path.eq_ignore_ascii_case(usual) {
+        None
+    } else {
+        // A document opens without the notes of a part elsewhere that cannot be read.
+        let mut attempt = budget.clone();
+        let Ok(document) = parse_xml(xml, path, &mut attempt) else {
+            return Ok(Vec::new());
+        };
+        *budget = attempt;
+        Some(document)
     };
     let relationship_path = relationship_part_path(path);
     let part_relationships = find_part(parts, &relationship_path)
@@ -250,7 +274,10 @@ pub(crate) fn parse_note_part(
     let relationships = part_relationships
         .as_ref()
         .unwrap_or(document_relationships);
-    let document = parse_xml(xml, path, budget)?;
+    let document = match document {
+        Some(document) => document,
+        None => parse_xml(xml, path, budget)?,
+    };
     let Some(root) = document.root() else {
         return Ok(Vec::new());
     };

@@ -1,5 +1,6 @@
+import builtins
 import os
-from typing import TypedDict, Any, Literal, Mapping, final
+from typing import TypedDict, Any, Literal, Mapping, Sequence, final
 
 class PngTarget(TypedDict):
     page: int
@@ -27,6 +28,24 @@ class LayoutError(DocxError): ...
 class RenderError(DocxError): ...
 class ExportError(DocxError):
     failure: dict[str, Any]
+class SessionError(DocxError):
+    """Base class for every edit-session refusal."""
+    code: str
+class SessionStateError(SessionError):
+    code: Literal["no-batch", "batch-staged", "retired", "closed"]
+class InvalidUpdateError(SessionError): ...
+class SessionSaveError(SessionError):
+    """The session holds something the native save does not write."""
+    part: str | None
+    family: str | None
+    feature: str | None
+    paragraph: int | None
+class RecoveryError(SessionError): ...
+class StaleParagraphIdsError(SessionError):
+    """Some saved paragraph, comment or revision IDs no longer apply, so the save was not recorded."""
+    stale: list[tuple[str, str]]
+    """Each owner and its paragraph ID; a comment's owner is `comment:{id}`. A suggestion,
+    `revision:{id}`, has its Word revision ID."""
 
 def render_docx_markdown(
     content: Mapping[str, Any], *, max_bytes: int = ...
@@ -408,3 +427,176 @@ class Document:
     ) -> None: ...
     def __len__(self) -> int: ...
     def __getitem__(self, paragraph: int | str) -> Paragraph: ...
+
+@final
+class SessionHead:
+    """A position in a generation's committed log. Store it in the transaction that commits the batch."""
+    def __new__(cls, sequence: int, digest: bytes) -> SessionHead: ...
+    @property
+    def sequence(self) -> int: ...
+    @property
+    def digest(self) -> bytes: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class SessionOpening:
+    """What the host stores once per generation, unchanged until it closes."""
+    def __new__(
+        cls, *, generation: str, seed: bytes, record: bytes, head: SessionHead
+    ) -> SessionOpening: ...
+    @property
+    def generation(self) -> str: ...
+    @property
+    def seed(self) -> bytes:
+        """The Yrs v1 update every replica of the generation loads first."""
+    @property
+    def record(self) -> bytes: ...
+    @property
+    def head(self) -> SessionHead:
+        """The head before the first batch."""
+
+@final
+class SessionBatch:
+    def __new__(
+        cls, *, sequence: int, owner_client_id: int, updates: Sequence[bytes]
+    ) -> SessionBatch: ...
+    @property
+    def sequence(self) -> int: ...
+    @property
+    def owner_client_id(self) -> int: ...
+    @property
+    def updates(self) -> list[bytes]:
+        """Every update the owner emitted for the batch, in order. Store them byte for byte."""
+
+@final
+class SessionSaveReport:
+    @property
+    def changed_parts(self) -> list[str]: ...
+    @property
+    def kept_unchanged(self) -> dict[str, int]:
+        """Changed paragraphs kept as their source bytes, counted per part."""
+    @property
+    def kept_paragraphs(self) -> list[KeptParagraph]: ...
+    @property
+    def structure_dropped(self) -> list[DroppedStructure]: ...
+
+@final
+class StagedBatch:
+    """A batch the session holds and the host has not committed yet."""
+    @property
+    def batch(self) -> SessionBatch: ...
+    @property
+    def head(self) -> SessionHead:
+        """The head once `batch` is committed."""
+    @property
+    def content_sequence(self) -> int:
+        """The session's `content_sequence` once `batch` is committed."""
+    @property
+    def follow_ups(self) -> list[bytes]:
+        """The updates this session wrote itself, which every peer needs beside the input."""
+    @property
+    def report(self) -> SessionSaveReport: ...
+
+@final
+class SessionSnapshot:
+    @property
+    def bytes(self) -> bytes: ...
+    @property
+    def head(self) -> SessionHead: ...
+    @property
+    def report(self) -> SessionSaveReport: ...
+    @property
+    def content_sequence(self) -> int:
+        """The last batch whose edits `bytes` holds."""
+    @property
+    def paragraph_ids(self) -> list[tuple[str, str]]:
+        """Each paragraph's owner and the ID `bytes` holds for it."""
+    @property
+    def identity_record(self) -> builtins.bytes:
+        """`paragraph_ids` and the IDs of the comments the session added, bound to `head`, to pass
+        to `record_saved_snapshot`."""
+
+@final
+class EditSession:
+    """One collaborative Word session, bound to the thread that opened it.
+
+    `apply_batch` and both `record_saved_*` methods stage a batch. Commit it to storage, then call
+    `commit_batch`; until then nothing else runs. A refusal that leaves uncommitted changes behind
+    retires the session, and `restore` opens a new one from the committed log."""
+    @staticmethod
+    def prepare(source: bytes, *, generation: str) -> SessionOpening:
+        """Seeds a new generation of `source`. Store the result before opening a session on it."""
+    @staticmethod
+    def restore(
+        source: bytes,
+        opening: SessionOpening,
+        *,
+        head: SessionHead,
+        checkpoint: bytes | None = ...,
+        batches: Sequence[SessionBatch] = ...,
+        client_id: int | None = ...,
+    ) -> EditSession:
+        """Opens the committed state at `head`: the opening, `checkpoint` and every batch after it.
+        Raises `SessionSaveError` when the native save cannot write that state.
+
+        The arguments are trusted storage, never a peer's bytes. `client_id` must be new to the
+        generation; one is generated by default."""
+    @property
+    def client_id(self) -> int: ...
+    @property
+    def head(self) -> SessionHead: ...
+    @property
+    def content_sequence(self) -> int:
+        """The last committed batch that changed the document rather than only publishing the
+        paragraph and comment IDs of a save. Edits are pending while it passes the
+        `content_sequence` of the published snapshot."""
+    @property
+    def status(self) -> Literal["ready", "staged", "retired", "closed"]: ...
+    def state_as_update(self) -> bytes: ...
+    def state_vector(self) -> bytes: ...
+    def diff(self, state_vector: bytes) -> bytes: ...
+    def has_pending_update(self) -> bool: ...
+    def apply_batch(self, updates: Sequence[bytes]) -> StagedBatch | None:
+        """Stages a peer's ordered updates, or returns `None` when they change nothing.
+
+        `InvalidUpdateError` from the check before applying leaves the session ready. A result
+        the native save does not write raises `SessionSaveError` and retires the session."""
+    def commit_batch(self) -> SessionHead:
+        """Adopts the staged batch. Call only once the host has durably committed it."""
+    def discard_batch(self) -> None:
+        """Retires the session after a staged batch was not committed."""
+    def check_save(
+        self,
+        *,
+        now: str | None = ...,
+        update_modified_date: bool = ...,
+        modified_by: str | None = ...,
+    ) -> SessionSaveReport: ...
+    def save_snapshot(
+        self,
+        *,
+        now: str | None = ...,
+        update_modified_date: bool = ...,
+        modified_by: str | None = ...,
+    ) -> SessionSnapshot: ...
+    def record_saved_paragraph_ids(
+        self, paragraph_ids: Sequence[tuple[str, str]]
+    ) -> StagedBatch | None:
+        """Stages these paragraph IDs as published, or returns `None` when all were. It cannot
+        tell where the pairs come from; use `record_saved_snapshot` for a snapshot.
+
+        One stale pair raises `StaleParagraphIdsError` for them all; check `status` afterwards,
+        as it retires the session if any was written."""
+    def record_saved_snapshot(self, record: bytes) -> StagedBatch | None:
+        """Stages the paragraph and comment IDs of a stored snapshot as published, over any batches
+        committed since it was saved, or returns `None` when all were. The batch leaves
+        `content_sequence` as it is.
+
+        `record` is the `identity_record` of a snapshot any session of this generation saved, at a
+        head this session has held: its opening, its checkpoint or one of the last few thousand
+        batches. Otherwise it raises `RecoveryError`, and `StaleParagraphIdsError` when an ID has
+        since moved or been taken. Both leave the session ready and unchanged."""
+    def checkpoint(self) -> bytes:
+        """The committed state, for `restore`."""
+    def close(self) -> None: ...

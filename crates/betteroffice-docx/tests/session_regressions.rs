@@ -614,29 +614,222 @@ fn mf08_resolves_a_suggestion_using_its_model_revision_id() {
         );
     }
 
-    let source = table_package(
-        PRIMARY,
-        "",
-        concat!(
-            r#"<w:ins w:id="11" w:author="Reviewer" w:date="2026-01-01T00:00:00Z">"#,
-            "<w:r><w:t>Cell text</w:t></w:r></w:ins>",
-        ),
+    let inserted = concat!(
+        r#"<w:ins w:id="11" w:author="Reviewer" w:date="2026-01-01T00:00:00Z">"#,
+        "<w:r><w:t>Cell text</w:t></w:r></w:ins>",
     );
-    let mut document = Document::open(&source).unwrap();
-    let target = ChangeTarget::Revision("11".to_owned());
-    let version = document.version();
-    for accept in [true, false] {
-        let result = if accept {
-            document.accept_change(&target)
+    let source = table_package(PRIMARY, AFTER_TABLE, inserted);
+    assert_cell_resolves(&source, &revision("11"), ["Cell text", ""]);
+}
+
+fn revision(id: &str) -> ChangeTarget {
+    ChangeTarget::Revision(id.to_owned())
+}
+
+fn resolve(
+    document: &mut Document,
+    target: &ChangeTarget,
+    accept: bool,
+) -> betteroffice_docx::Result<betteroffice_docx::Receipt> {
+    if accept {
+        document.accept_change(target)
+    } else {
+        document.reject_change(target)
+    }
+}
+
+/// Accepts and rejects `target` in the cell of `source`, which leaves `texts` and no revision in
+/// the session, its saved bytes and the reopened document, and every other byte as it was.
+fn assert_cell_resolves(source: &[u8], target: &ChangeTarget, texts: [&str; 2]) {
+    let xml_of = |bytes: &[u8]| {
+        let mut parts = parts_of(bytes);
+        let at = parts
+            .iter()
+            .position(|(name, _)| name == "word/document.xml")
+            .unwrap();
+        let (_, xml) = parts.remove(at);
+        (String::from_utf8(xml).unwrap(), parts)
+    };
+    // The markup before the cell's paragraph, that paragraph, and the markup after it.
+    let around = |xml: &str| {
+        let start = xml[..xml.find("1A000040").unwrap()].rfind("<w:p ").unwrap();
+        // A paragraph left without content may be one empty tag.
+        let tag = start + xml[start..].find('>').unwrap() + 1;
+        let end = if xml[..tag].ends_with("/>") {
+            tag
         } else {
-            document.reject_change(&target)
+            tag + xml[tag..].find("</w:p>").unwrap() + "</w:p>".len()
         };
+        [&xml[..start], &xml[start..end], &xml[end..]].map(str::to_owned)
+    };
+    let (original, other_parts) = xml_of(source);
+    let [before, _, after] = around(&original);
+
+    for (accept, expected) in [(true, texts[0]), (false, texts[1])] {
+        let mut document = Document::open(source).unwrap();
+        let version = document.version();
+        let receipt = resolve(&mut document, target, accept).unwrap();
+        assert!(!receipt.revision_ids.is_empty(), "{accept}");
+        if let ChangeTarget::Revision(id) = target {
+            assert_eq!(&receipt.revision_ids, std::slice::from_ref(id), "{accept}");
+        }
+        let resolved = document.version();
+        assert_ne!(resolved, version, "{accept}");
+
+        let saved = document.save_report().unwrap();
+        assert!(!saved.whole_model_write, "{accept}");
+        assert_eq!(document.version(), resolved, "{accept}");
+        let (xml, parts) = xml_of(&saved.bytes);
+        assert_eq!(parts, other_parts, "{accept}");
+        let [saved_before, paragraph, saved_after] = around(&xml);
+        assert_eq!((saved_before, saved_after), (before.clone(), after.clone()));
+        for markup in ["<w:ins", "<w:del", "Reviewer"] {
+            assert!(!paragraph.contains(markup), "{accept}: {paragraph}");
+        }
+
+        let mut reopened = Document::open(&saved.bytes).unwrap();
+        let held = document.paragraph("1A000040").unwrap();
+        let read = reopened.paragraph("1A000040").unwrap();
+        assert_eq!(get_paragraph_text(read), expected, "{accept}");
+        assert_eq!(read.content, held.content, "{accept}");
+
+        // The change is gone from the session and the file alike, and neither moves on.
+        if matches!(target, ChangeTarget::Revision(_)) {
+            for document in [&mut document, &mut reopened] {
+                let version = document.version();
+                for again in [true, false] {
+                    assert!(resolve(document, target, again).is_err(), "{accept}");
+                }
+                assert_eq!(document.version(), version, "{accept}");
+                assert_eq!(document.save().unwrap(), saved.bytes, "{accept}");
+            }
+        }
+        append(&mut reopened);
+        let again = Document::open(&reopened.save().unwrap()).unwrap();
+        assert_eq!(
+            get_paragraph_text(again.paragraph("1A000040").unwrap()),
+            expected,
+            "{accept}"
+        );
+    }
+}
+
+/// Refuses to accept or reject revision 11 of the cell holding `content`, changing nothing.
+fn assert_cell_revision_kept(content: &str) {
+    let source = with_document_xml(&table_package(PRIMARY, AFTER_TABLE, content), |xml| {
+        xml.replacen(
+            "<w:document ",
+            r#"<w:document xmlns:zz="urn:example:unknown" "#,
+            1,
+        )
+    });
+    let mut document = Document::open(&source).unwrap();
+    let version = document.version();
+    let model = document.model().clone();
+    for accept in [true, false] {
+        let result = resolve(&mut document, &revision("11"), accept);
         assert!(
             matches!(result, Err(Error::SessionSave(_))),
-            "{accept}: {result:?}"
+            "{accept}: {content}: {result:?}"
         );
-        assert_eq!(document.version(), version);
-        assert_eq!(document.save().unwrap(), source);
+        assert_eq!(document.version(), version, "{accept}: {content}");
+        assert_eq!(document.model(), &model, "{accept}: {content}");
+        assert_eq!(document.save().unwrap(), source, "{accept}: {content}");
+    }
+}
+
+#[test]
+fn resolving_a_cell_deletion_keeps_the_formatting_of_its_text() {
+    let content = concat!(
+        "<w:r><w:t>Keep</w:t></w:r>",
+        r#"<w:del w:id="11" w:author="Reviewer" w:date="2026-01-01T00:00:00Z">"#,
+        "<w:r><w:rPr><w:b/></w:rPr><w:delText>bold</w:delText></w:r></w:del>",
+    );
+    let source = table_package(PRIMARY, AFTER_TABLE, content);
+    assert_cell_resolves(&source, &revision("11"), ["Keep", "Keepbold"]);
+
+    let mut document = Document::open(&source).unwrap();
+    document.reject_change(&revision("11")).unwrap();
+    let reopened = Document::open(&document.save().unwrap()).unwrap();
+    let [_, ParagraphContent::Inline(InlineNode::Run(restored))] =
+        reopened.paragraph("1A000040").unwrap().content.as_slice()
+    else {
+        panic!("expected the restored run beside the kept one");
+    };
+    let formatting = restored.formatting.as_ref().unwrap();
+    assert_eq!(formatting.bold, Some(true));
+}
+
+/// A suggestion made in a cell is resolved from the file it was saved to.
+#[test]
+fn a_saved_cell_suggestion_resolves_after_reopening() {
+    let source = table_package(PRIMARY, AFTER_TABLE, "<w:r><w:t>Cell text</w:t></w:r>");
+    let mut document = Document::open(&source).unwrap();
+    let context = EditCtx::local(REVIEWER, DATE).suggesting();
+    document
+        .replace_paragraph_text_with("1A000040", "Omega", 1, &context)
+        .unwrap();
+    let suggested = document.save().unwrap();
+    let length = "Omega".len() + "Cell text".len();
+    let both = ChangeTarget::Range(StoryRange::new("body:t0:r0c0", 0, length as u32));
+    assert_cell_resolves(&suggested, &both, ["Omega", "Cell text"]);
+
+    let mut reopened = Document::open(&suggested).unwrap();
+    let changes: Vec<(String, String)> = reopened
+        .paragraph("1A000040")
+        .unwrap()
+        .content
+        .iter()
+        .filter_map(|content| match content {
+            ParagraphContent::Tracked(change) => {
+                Some((change.node_type.clone(), change.info.id.to_string()))
+            }
+            _ => None,
+        })
+        .collect();
+    let [(first, id), (second, other)] = changes.as_slice() else {
+        panic!("expected an insertion and a deletion: {changes:?}");
+    };
+    assert_ne!(first, second);
+    // One suggestion saves both halves under one id, which names the whole replacement.
+    assert_eq!(id, other);
+    assert_cell_resolves(&suggested, &revision(id), ["Omega", "Cell text"]);
+
+    // Half of it alone would leave the other half to be written from the model.
+    let split = if first == "insertion" {
+        "Omega".len()
+    } else {
+        "Cell text".len()
+    };
+    let version = reopened.version();
+    for (start, end) in [(0, split), (split, length)] {
+        let half = StoryRange::new("body:t0:r0c0", start as u32, end as u32);
+        let half = ChangeTarget::Range(half);
+        for accept in [true, false] {
+            let result = resolve(&mut reopened, &half, accept);
+            assert!(
+                matches!(result, Err(Error::SessionSave(_))),
+                "{start}..{end} {accept}: {result:?}"
+            );
+            assert_eq!(reopened.version(), version);
+            assert_eq!(reopened.save().unwrap(), suggested);
+        }
+    }
+}
+
+#[test]
+fn a_cell_revision_beside_what_a_save_cannot_keep_is_refused() {
+    let plain = concat!(
+        r#"<w:ins w:id="11" w:author="Reviewer"><w:r><w:t>added</w:t></w:r></w:ins>"#,
+        "<w:r><w:t>tail</w:t></w:r>",
+    );
+    for beside in [
+        r#"<w:del w:id="12" w:author="Reviewer"><w:r><w:delText>gone</w:delText></w:r></w:del>"#,
+        r#"<w:ins w:id="12" w:author="Source" zz:mark="7"><w:r><w:t>marked</w:t></w:r></w:ins>"#,
+        "<w:r><w:rPr><w:noProof/></w:rPr><w:t>unproofed</w:t></w:r>",
+        r#"<w:hyperlink w:anchor="x"><w:r><w:t>linked</w:t></w:r></w:hyperlink>"#,
+    ] {
+        assert_cell_revision_kept(&format!("{plain}{beside}"));
     }
 }
 

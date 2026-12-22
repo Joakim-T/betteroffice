@@ -10,9 +10,8 @@ use serde_json::Value;
 use yrs::{Any, Map, MapRef, Out, ReadTxn, Transact};
 
 use super::source::{
-    COMMENTS_PART, ENDNOTES_PART, FOOTNOTES_PART, InlineSource, Provenance, ReadSource,
-    RelationshipTarget, SourceComment, SourceMerge, TableLayout, Witness, cell_table, move_key,
-    story_root,
+    COMMENTS_PART, InlineSource, Provenance, ReadSource, RelationshipTarget, SourceComment,
+    SourceMerge, TableLayout, Witness, cell_table, move_key, story_root,
 };
 use super::*;
 use crate::list_definitions::effective_list_state;
@@ -27,8 +26,8 @@ use crate::seed::{SourceMetadata, numeric_field_instruction};
 use crate::sticky_positions::sticky_offset;
 use crate::target::{EditTextView, StoryView, TextPosition, Views, drawing_from_payload};
 use crate::{
-    COMMENTS, DEL, EditingDoc, INS, KIND_KEY, TextRange, decode_anchor, map_string, story_ref,
-    story_text,
+    COMMENTS, DEL, EditingDoc, INS, KIND_KEY, TextRange, comment_seed, decode_anchor, map_string,
+    story_ref, story_text,
 };
 
 /// Nesting levels of tables, block controls and field results the walk descends.
@@ -1210,14 +1209,10 @@ impl<'a> Exporter<'a> {
             if known.contains(story.as_str()) || story_root(story) != story {
                 continue;
             }
-            let (category, kind, part) = if story.starts_with("fn:") {
-                (
-                    StorySelection::Footnotes,
-                    StoryKind::Footnote,
-                    FOOTNOTES_PART,
-                )
+            let (category, kind) = if story.starts_with("fn:") {
+                (StorySelection::Footnotes, StoryKind::Footnote)
             } else if story.starts_with("en:") {
-                (StorySelection::Endnotes, StoryKind::Endnote, ENDNOTES_PART)
+                (StorySelection::Endnotes, StoryKind::Endnote)
             } else {
                 unclassified += usize::from(story.starts_with("hf:"));
                 continue;
@@ -1227,7 +1222,7 @@ impl<'a> Exporter<'a> {
                 ExportStory {
                     story: story.clone(),
                     kind,
-                    part: self.read().map(|_| part.to_owned()),
+                    part: self.read().map(|read| read.note_part(kind)),
                     note_id: Some(story[3..].to_owned()),
                     comment: None,
                     uses: Vec::new(),
@@ -1310,8 +1305,8 @@ impl<'a> Exporter<'a> {
     }
 
     /// Comments from the session's comment store in source order and then by id. A field of a
-    /// source comment reads the store once it has been written there since the source was
-    /// retained, and the source until then.
+    /// source comment reads the store once it differs from the source there, or for state seeded
+    /// without comment metadata once it has been written since the source was retained.
     fn plan_comments<T: ReadTxn>(
         &mut self,
         views: &mut Views<'_, T>,
@@ -1341,12 +1336,14 @@ impl<'a> Exporter<'a> {
                 stored.insert(id.to_owned(), (values, ranges));
             }
         }
+        let metadata_seeded = comment_seed::metadata_seeded(txn);
         let mut order: Vec<String> = Vec::new();
         let mut sources: HashMap<String, &SourceComment> = HashMap::new();
         if let Some(read) = self.read() {
             for comment in &read.comments {
                 if stored.contains_key(&comment.id)
-                    || (!read.seeded_comments.contains(&comment.id)
+                    || (!metadata_seeded
+                        && !read.seeded_comments.contains(&comment.id)
                         && !read.comment_writes.written(&comment.id, "anchors"))
                 {
                     order.push(comment.id.clone());
@@ -1375,6 +1372,9 @@ impl<'a> Exporter<'a> {
             let current = |key: &str| -> Option<Option<&Any>> {
                 let (values, _) = entry?;
                 let written = match (source, read) {
+                    (Some(source), _) if metadata_seeded => {
+                        !comment_seed::unchanged(key, values.get(key), Some(source))
+                    }
                     (Some(_), Some(read)) => read.comment_writes.written(&id, key),
                     _ => true,
                 };
@@ -1423,7 +1423,7 @@ impl<'a> Exporter<'a> {
             let body = match current("body") {
                 Some(Some(Any::Array(blocks))) => CommentBody::Stored(Arc::clone(blocks)),
                 Some(Some(Any::String(text))) => CommentBody::Text(text.to_string()),
-                Some(_) if source.is_none() => CommentBody::Empty,
+                Some(_) if metadata_seeded || source.is_none() => CommentBody::Empty,
                 _ => match source {
                     Some(source) => CommentBody::Source(&source.body),
                     None => CommentBody::Empty,

@@ -1050,6 +1050,30 @@ impl EditSession {
             .map_err(js_err)
     }
 
+    /// [`EditSession::save_docx_native`] beside what the save changed, kept or dropped, as JSON.
+    /// @internal
+    #[wasm_bindgen(unchecked_return_type = "{ docx: Uint8Array; report: string }")]
+    pub fn save_docx_native_with_report(&self) -> Result<JsValue, JsValue> {
+        let save = self
+            .core
+            .save_docx(&crate::save::session::SessionSaveOptions::default())
+            .map_err(js_err)?;
+        let report = serde_json::json!({
+            "changedParts": save.report.changed_parts,
+            "keptUnchanged": save.report.kept_unchanged,
+            "keptParagraphs": save.report.kept_paragraphs,
+            "structureDropped": save.report.structure_dropped,
+        });
+        let object = js_sys::Object::new();
+        js_sys::Reflect::set(
+            &object,
+            &"docx".into(),
+            &Uint8Array::from(save.bytes.as_slice()),
+        )?;
+        js_sys::Reflect::set(&object, &"report".into(), &report.to_string().into())?;
+        Ok(object.into())
+    }
+
     /// @internal
     pub fn project_document_json(&self, input_json: &str) -> Result<String, JsValue> {
         self.core

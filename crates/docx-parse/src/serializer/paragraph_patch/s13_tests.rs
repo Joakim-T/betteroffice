@@ -49,13 +49,17 @@ fn save_patch_with_warnings(
 
 #[test]
 fn paragraph_patch_s13_keeps_source_and_allows_insertions() {
-    let source = "<w:p w:rsidR='87654321'><w:r><w:rPr><w:noProof/></w:rPr><w:t>old</w:t></w:r></w:p>";
+    let source =
+        "<w:p w:rsidR='87654321'><w:r><w:rPr><w:noProof/></w:rPr><w:t>old</w:t></w:r></w:p>";
     let output = save_patch(source, "old").unwrap();
     let root = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#;
-    assert_eq!(output, format!(
-        "{root}{}<w:p><w:r><w:t>inserted</w:t></w:r></w:p>\n<w:p w:rsidR='12345678'><w:r><w:t>keep</w:t></w:r></w:p></w:body></w:document>",
-        source.replace("old", "new")
-    ));
+    assert_eq!(
+        output,
+        format!(
+            "{root}{}<w:p><w:r><w:t>inserted</w:t></w:r></w:p>\n<w:p w:rsidR='12345678'><w:r><w:t>keep</w:t></w:r></w:p></w:body></w:document>",
+            source.replace("old", "new")
+        )
+    );
 }
 
 #[test]
@@ -169,7 +173,10 @@ fn paragraph_patch_s13_seed_mismatch_uses_counted_paragraph_replacement() {
     let (output, warnings) = save_patch_with_warnings(source, "bad").unwrap();
     let (expected, _) = save_patch_with_warnings(source, "old").unwrap();
     assert_eq!(output.as_bytes(), expected.as_bytes());
-    assert_eq!(warnings, ["DOCX_MINIMAL_PATCH replace counts {\"ambiguous\":1}"]);
+    assert_eq!(
+        warnings,
+        ["DOCX_MINIMAL_PATCH replace counts {\"ambiguous\":1}"]
+    );
 }
 
 #[test]
@@ -184,7 +191,10 @@ fn paragraph_patch_s13_unsupported_structure_uses_legacy_replacement() {
             "{root}<w:p><w:r><w:t>new</w:t></w:r></w:p><w:p><w:r><w:t>inserted</w:t></w:r></w:p>\n{keep}</w:body></w:document>"
         )
     );
-    assert_eq!(warnings, ["DOCX_MINIMAL_PATCH replace counts {\"field\":1}"]);
+    assert_eq!(
+        warnings,
+        ["DOCX_MINIMAL_PATCH replace counts {\"field\":1}"]
+    );
 }
 
 #[test]
@@ -310,7 +320,10 @@ fn paragraph_patch_s13_a_declined_edit_beside_a_field_result_saves_the_edited_te
         paragraph_text(saved),
         paragraph_text(base_package(&source)).replacen("abc", "Abc", 1)
     );
-    assert_eq!(warnings, ["DOCX_MINIMAL_PATCH replace counts {\"field\":1}"]);
+    assert_eq!(
+        warnings,
+        ["DOCX_MINIMAL_PATCH replace counts {\"field\":1}"]
+    );
 }
 
 fn mixed_request(middle: &str) -> (String, S13SaveRequest) {
@@ -361,6 +374,227 @@ fn mixed_request(middle: &str) -> (String, S13SaveRequest) {
     (source, request)
 }
 
+/// The source and [`mixed_request`] whose middle paragraph selects `selected words`, a run with
+/// `w:noProof`, for comment 1, with its model holding `content` and the comments `ids`. The
+/// planner declines the paragraph as `detail`.
+fn moved_comment(content: Value, ids: &[u32], detail: &str) -> (String, S13SaveRequest) {
+    let (source, request) = mixed_request(concat!(
+        r#"<w:p><w:r><w:t xml:space="preserve">Eta before </w:t></w:r>"#,
+        r#"<w:commentRangeStart w:id="1"/><w:r><w:rPr><w:noProof/></w:rPr>"#,
+        r#"<w:t>selected words</w:t></w:r><w:commentRangeEnd w:id="1"/>"#,
+        r#"<w:r w:rsidR="00AB"><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr>"#,
+        r#"<w:commentReference w:id="1"/></w:r>"#,
+        r#"<w:r><w:t xml:space="preserve"> after</w:t></w:r></w:p>"#
+    ));
+    let mut value = serde_json::to_value(request).unwrap();
+    value["document"]["content"][2]["content"] = content;
+    value["document"]["comments"] = ids
+        .iter()
+        .map(|id| json!({"id": id, "author": "A", "content": []}))
+        .collect();
+    let plan = &mut value["paragraphIds"];
+    plan["splicedParts"][0]["legacyParagraphs"][0]["detail"] = json!(detail);
+    if !ids.contains(&1) {
+        plan["removedCommentIds"] = json!(["1"]);
+    }
+    (source, serde_json::from_value(value).unwrap())
+}
+
+/// A native save of [`moved_comment`].
+fn save_moved_comment(content: Value, ids: &[u32], detail: &str) -> Result<String, String> {
+    let (source, request) = moved_comment(content, ids, detail);
+    let parts = ooxml_opc::unzip_parts(&base_package(&source)).unwrap();
+    let saved = prepare_docx_s13_parts(request, &parts, None).map_err(|error| error.to_string())?;
+    assert!(!saved.whole.contains(&"word/document.xml".to_owned()));
+    let (_, bytes) = saved
+        .written
+        .into_iter()
+        .find(|(path, _)| path == "word/document.xml")
+        .unwrap();
+    Ok(String::from_utf8(bytes).unwrap())
+}
+
+fn comment_model(items: &[(&str, &str)]) -> Value {
+    items
+        .iter()
+        .map(|(kind, value)| match *kind {
+            "text" => json!({"type": "run", "content": [{"type": "text", "text": value}]}),
+            "reference" => json!({
+                "type": "run", "formatting": {"styleId": "CommentReference"},
+                "content": [{"type": "commentReference", "id": value.parse::<u32>().unwrap()}]
+            }),
+            _ => json!({"type": kind, "id": value.parse::<u32>().unwrap()}),
+        })
+        .collect()
+}
+
+#[test]
+fn moving_only_comment_markers_keeps_run_properties_the_model_lacks() {
+    const START: &str = "commentRangeStart";
+    const END: &str = "commentRangeEnd";
+    let source_reference = r#"<w:r w:rsidR="00AB"><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="1"/></w:r>"#;
+    let cases = [
+        (
+            "narrowed",
+            vec![
+                ("text", "Eta before "),
+                (START, "1"),
+                ("text", "selected"),
+                (END, "1"),
+                ("reference", "1"),
+                ("text", " words after"),
+            ],
+            vec![1],
+            vec!["selected", " words"],
+        ),
+        (
+            "overlapped",
+            vec![
+                ("text", "Eta "),
+                (START, "3"),
+                ("text", "before "),
+                (START, "1"),
+                ("text", "selected"),
+                (END, "3"),
+                ("reference", "3"),
+                ("text", " words"),
+                (END, "1"),
+                ("reference", "1"),
+                ("text", " after"),
+            ],
+            vec![1, 3],
+            vec!["selected", " words"],
+        ),
+        (
+            "replied to",
+            vec![
+                ("text", "Eta before "),
+                (START, "1"),
+                (START, "3"),
+                ("text", "selected words"),
+                (END, "1"),
+                (END, "3"),
+                ("reference", "1"),
+                ("reference", "3"),
+                ("text", " after"),
+            ],
+            vec![1, 3],
+            vec!["selected words"],
+        ),
+        (
+            "deleted",
+            vec![("text", "Eta before selected words after")],
+            vec![],
+            vec!["selected words"],
+        ),
+    ];
+    for (name, items, ids, pieces) in cases {
+        for detail in ["marker: mutation or touch", "field: legacy field"] {
+            let xml = save_moved_comment(comment_model(&items), &ids, detail)
+                .unwrap_or_else(|error| panic!("{name}, {detail}: {error}"));
+            // The two patched neighbours hold the property too.
+            assert_eq!(
+                xml.matches("<w:noProof/>").count(),
+                pieces.len() + 2,
+                "{name}: {xml}"
+            );
+            for &piece in &pieces {
+                let space = if piece.trim() == piece {
+                    ""
+                } else {
+                    " xml:space=\"preserve\""
+                };
+                let text = format!("<w:t{space}>{piece}</w:t>");
+                let run = xml.split("<w:r>").find(|run| run.contains(&text));
+                assert!(
+                    run.is_some_and(|run| run.starts_with("<w:rPr><w:noProof/></w:rPr>")),
+                    "{name}, {piece}: {xml}"
+                );
+            }
+            let written: Vec<_> = xml
+                .split("<w:comment")
+                .skip(1)
+                .map(|tag| tag.split_once("\"/>").unwrap().0.replace(" w:id=\"", ""))
+                .collect();
+            let expected: Vec<_> = items
+                .iter()
+                .filter(|(kind, _)| *kind != "text")
+                .map(|(kind, id)| {
+                    let kind = kind.strip_prefix("comment").unwrap_or("Reference");
+                    format!("{kind}{id}")
+                })
+                .collect();
+            assert_eq!(written, expected, "{name}: {xml}");
+            let stays = matches!(name, "overlapped" | "replied to");
+            assert_eq!(xml.contains(source_reference), stays, "{name}: {xml}");
+        }
+    }
+}
+
+#[test]
+fn a_browser_save_of_a_moved_comment_keeps_the_patches_of_other_paragraphs() {
+    let content = comment_model(&[
+        ("text", "Eta before "),
+        ("commentRangeStart", "1"),
+        ("text", "selected"),
+        ("commentRangeEnd", "1"),
+        ("reference", "1"),
+        ("text", " words after"),
+    ]);
+    let (source, request) = moved_comment(content, &[1], "marker: mutation or touch");
+    let patched = "<w:p><w:r><w:rPr><w:noProof/></w:rPr><w:t>old</w:t></w:r></w:p>";
+    assert_eq!(source.matches(patched).count(), 2);
+    let saved = write_docx_s13(request, &base_package(&source)).unwrap();
+    let xml = String::from_utf8(part_map(&saved)["word/document.xml"].clone()).unwrap();
+    assert_eq!(
+        xml.matches(&patched.replace("old", "new")).count(),
+        2,
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<w:t>selected</w:t></w:r><w:commentRangeEnd w:id=\"1\"/>"),
+        "{xml}"
+    );
+}
+
+#[test]
+fn editing_text_beside_a_moved_comment_does_not_drop_run_properties_the_model_lacks() {
+    let content = comment_model(&[
+        ("text", "Eta before "),
+        ("commentRangeStart", "1"),
+        ("text", "chosen"),
+        ("commentRangeEnd", "1"),
+        ("reference", "1"),
+        ("text", " words after"),
+    ]);
+    let error = save_moved_comment(content, &[1], "marker: mutation or touch").unwrap_err();
+    assert!(
+        error.contains("would drop w:noProof (the paragraph has other edits)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_prepared_save_refuses_a_patch_without_the_comment_markers_of_its_model() {
+    let (source, request) = mixed_request("<w:p><w:r><w:t>middle</w:t></w:r></w:p>");
+    let parts = ooxml_opc::unzip_parts(&base_package(&source)).unwrap();
+    prepare_docx_s13_parts(request.clone(), &parts, None).unwrap();
+    let mut value = serde_json::to_value(request).unwrap();
+    value["document"]["comments"] = json!([{"id": 7, "author": "A", "content": []}]);
+    let content = value["document"]["content"][1]["content"]
+        .as_array_mut()
+        .unwrap();
+    content.insert(0, json!({"type": "commentRangeStart", "id": 7}));
+    content.push(json!({"type": "commentRangeEnd", "id": 7}));
+    let error = prepare_docx_s13_parts(serde_json::from_value(value).unwrap(), &parts, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("does not hold the model's comment markers"),
+        "{error}"
+    );
+}
+
 fn assert_writer_conflict_replaces_only_paragraph(
     middle: &str,
     patch: Value,
@@ -370,7 +604,8 @@ fn assert_writer_conflict_replaces_only_paragraph(
     let (source, mut request) = mixed_request(middle);
     let part = &mut request.paragraph_ids.as_mut().unwrap().spliced_parts[0];
     part.legacy_paragraphs.clear();
-    part.paragraph_patches.push(serde_json::from_value(patch).unwrap());
+    part.paragraph_patches
+        .push(serde_json::from_value(patch).unwrap());
     paragraph["sourceOrdinal"] = json!(2);
     request.document.content[2] = serde_json::from_value(paragraph).unwrap();
     assert_ambiguous_paragraph_replacement(&source, request, middle, replacement);
@@ -386,7 +621,10 @@ fn assert_ambiguous_paragraph_replacement(
     let parts = part_map(&saved);
     let expected = source.replace("old", "new").replace(middle, replacement);
     assert_eq!(parts["word/document.xml"].as_slice(), expected.as_bytes());
-    assert_eq!(warnings, ["DOCX_MINIMAL_PATCH replace counts {\"ambiguous\":1}"]);
+    assert_eq!(
+        warnings,
+        ["DOCX_MINIMAL_PATCH replace counts {\"ambiguous\":1}"]
+    );
 }
 
 #[test]
@@ -427,7 +665,8 @@ fn paragraph_patch_s13_whitespace_comment_id_replaces_only_changed_paragraph() {
     });
     let part = &mut request.paragraph_ids.as_mut().unwrap().spliced_parts[0];
     part.legacy_paragraphs.clear();
-    part.paragraph_patches.push(serde_json::from_value(patch).unwrap());
+    part.paragraph_patches
+        .push(serde_json::from_value(patch).unwrap());
     let mut paragraph = text_paragraph("aXc", None);
     paragraph["sourceOrdinal"] = json!(2);
     paragraph["content"].as_array_mut().unwrap().push(json!({
@@ -657,9 +896,14 @@ fn paragraph_patch_s13_body_edit_keeps_overlapping_header_and_footer_unchanged()
     let body = std::str::from_utf8(&after["word/document.xml"]).unwrap();
     assert_eq!(
         body,
-        source.replace("old", "new").replace(">field<", ">replaced<")
+        source
+            .replace("old", "new")
+            .replace(">field<", ">replaced<")
     );
-    assert_eq!(warnings, ["DOCX_MINIMAL_PATCH replace counts {\"field\":1}"]);
+    assert_eq!(
+        warnings,
+        ["DOCX_MINIMAL_PATCH replace counts {\"field\":1}"]
+    );
 }
 
 #[test]
@@ -675,16 +919,22 @@ fn paragraph_patch_s13_resolves_retained_attributes_at_ancestor_namespaces() {
             .replace("<w:r><w:rPr>", "<w:r x:keep='A&#x26;B'><w:rPr>");
         request.paragraph_ids.as_mut().unwrap().spliced_parts[0].sha256 =
             format!("{:x}", Sha256::digest(source.as_bytes()));
-        let (saved, warnings) = write_docx_s13_with_warnings(request, &base_package(&source)).unwrap();
+        let (saved, warnings) =
+            write_docx_s13_with_warnings(request, &base_package(&source)).unwrap();
         let parts = part_map(&saved);
         let output = std::str::from_utf8(&parts["word/document.xml"]).unwrap();
         assert_eq!(
             output,
-            source.replace("old", "new").replace(">field<", ">replaced<"),
+            source
+                .replace("old", "new")
+                .replace(">field<", ">replaced<"),
             "{element}"
         );
         assert_eq!(output.matches("x:keep='A&#x26;B'").count(), 2);
-        assert_eq!(warnings, ["DOCX_MINIMAL_PATCH replace counts {\"field\":1}"]);
+        assert_eq!(
+            warnings,
+            ["DOCX_MINIMAL_PATCH replace counts {\"field\":1}"]
+        );
     }
 }
 
@@ -893,7 +1143,11 @@ fn paragraph_patch_s13_a_moved_section_boundary_does_not_keep_the_source_body() 
         .unwrap(),
     );
     let error = write_docx_s13_with_warnings(request, &base_package(&source)).unwrap_err();
-    assert!(error.to_string().contains("unsafe section paragraph splice"));
+    assert!(
+        error
+            .to_string()
+            .contains("unsafe section paragraph splice")
+    );
 }
 
 #[test]
@@ -1165,9 +1419,14 @@ fn paragraph_patch_s13_admission_rejection_replaces_only_changed_paragraphs() {
     let (saved, warnings) = write_docx_s13_with_warnings(request, &base_package(&source)).unwrap();
     let parts = part_map(&saved);
     let output = std::str::from_utf8(&parts["word/document.xml"]).unwrap();
-    let expected = source.replace("old", "new").replace(">field<", ">replaced<");
+    let expected = source
+        .replace("old", "new")
+        .replace(">field<", ">replaced<");
     assert_eq!(output, expected);
-    assert_eq!(warnings, ["DOCX_MINIMAL_PATCH replace counts {\"field\":1}"]);
+    assert_eq!(
+        warnings,
+        ["DOCX_MINIMAL_PATCH replace counts {\"field\":1}"]
+    );
 }
 
 #[test]
@@ -1194,10 +1453,9 @@ fn paragraph_patch_s13_admission_rejection_keeps_patched_neighbors_exact() {
         let (saved, warnings) =
             write_docx_s13_with_warnings(request, &base_package(&source)).unwrap();
         let parts = part_map(&saved);
-        let expected = source.replace("old", "new").replace(
-            rejected,
-            "<w:p><w:r><w:t>replaced</w:t></w:r></w:p>",
-        );
+        let expected = source
+            .replace("old", "new")
+            .replace(rejected, "<w:p><w:r><w:t>replaced</w:t></w:r></w:p>");
         assert_eq!(parts["word/document.xml"].as_slice(), expected.as_bytes());
         assert_eq!(warnings, ["DOCX_MINIMAL_PATCH replace counts {\"sdt\":1}"]);
     }
@@ -1210,7 +1468,8 @@ fn paragraph_patch_s13_admission_replacement_keeps_insertion_anchors() {
         "<w:t>old</w:t></w:r></w:p>"
     );
     let (output, warnings) = save_patch_with_warnings(source, "old").unwrap();
-    let root = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#;
+    let root =
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#;
     let expected = format!(
         "{root}<w:body>{}<w:p><w:r><w:t>inserted</w:t></w:r></w:p>\n\
          <w:p w:rsidR='12345678'><w:r><w:t>keep</w:t></w:r></w:p></w:body></w:document>",
@@ -1320,7 +1579,10 @@ fn paragraph_patch_s13_legacy_only_and_captured_plans_reject_source_drift() {
         let output = String::from_utf8(part_map(&saved)["word/document.xml"].clone()).unwrap();
         assert_eq!(output, source.replace(">field<", ">replaced<"));
         if legacy {
-            assert_eq!(warnings, ["DOCX_MINIMAL_PATCH replace counts {\"restyle\":1}"]);
+            assert_eq!(
+                warnings,
+                ["DOCX_MINIMAL_PATCH replace counts {\"restyle\":1}"]
+            );
         } else {
             assert!(warnings.is_empty(), "{warnings:?}");
         }
@@ -1382,10 +1644,9 @@ fn paragraph_patch_s13_replaces_only_the_balanced_field_paragraph() {
     let output = String::from_utf8(part_map(&saved)["word/document.xml"].clone()).unwrap();
     assert_eq!(
         output,
-        source.replace("old", "new").replace(
-            field,
-            "<w:p><w:r><w:t>replaced</w:t></w:r></w:p>"
-        )
+        source
+            .replace("old", "new")
+            .replace(field, "<w:p><w:r><w:t>replaced</w:t></w:r></w:p>")
     );
     assert!(warnings.contains(&"DOCX_MINIMAL_PATCH replace counts {\"field\":1}".to_owned()));
 }
@@ -1403,7 +1664,10 @@ fn paragraph_patch_s13_unadmitted_structure_uses_counted_paragraph_replacement()
             .replace("old", "new")
             .replace(field, "<w:p><w:r><w:t>replaced</w:t></w:r></w:p>")
     );
-    assert_eq!(warnings, ["DOCX_MINIMAL_PATCH replace counts {\"field\":1}"]);
+    assert_eq!(
+        warnings,
+        ["DOCX_MINIMAL_PATCH replace counts {\"field\":1}"]
+    );
 }
 
 #[test]
@@ -1416,7 +1680,10 @@ fn paragraph_patch_s13_rejects_selective_patch_plans() {
     let error = write_docx_s13(request, &base_package(&source))
         .unwrap_err()
         .to_string();
-    assert!(error.contains("DOCX_MINIMAL_PATCH [INVALID_PLAN]"), "{error}");
+    assert!(
+        error.contains("DOCX_MINIMAL_PATCH [INVALID_PLAN]"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1602,7 +1869,8 @@ fn paragraph_patch_s13_counts_changed_inheritance_as_restyle() {
             }]}
         }))
         .unwrap();
-        let (saved, warnings) = write_docx_s13_with_warnings(request, &base_package(&source)).unwrap();
+        let (saved, warnings) =
+            write_docx_s13_with_warnings(request, &base_package(&source)).unwrap();
         let output = String::from_utf8(part_map(&saved)["word/document.xml"].clone()).unwrap();
         assert_eq!(
             output,

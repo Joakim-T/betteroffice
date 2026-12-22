@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 const PATTERNS: [&str; 3] = ["\"numId\"", "ListState::new(", ".numbering()"];
 
 /// Each source file and pattern allowed outside test code, with why.
-const ALLOWED: [(&str, &str, &str); 5] = [
+const ALLOWED: [(&str, &str, &str); 6] = [
     (
         "batch.rs",
         "\"numId\"",
@@ -26,6 +26,11 @@ const ALLOWED: [(&str, &str, &str); 5] = [
         "list_definitions.rs",
         ".numbering()",
         "the effective definitions start from the source package's",
+    ),
+    (
+        "save/session/readback.rs",
+        "\"numId\"",
+        "compares a saved numPr with the live one, whose created list is already resolved",
     ),
     (
         "seed.rs",

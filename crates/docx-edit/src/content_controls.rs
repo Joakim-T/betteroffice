@@ -1602,7 +1602,8 @@ pub fn list_package_content_controls(
     parts: &[(String, Vec<u8>)],
     options: &ContentControlsOptions,
 ) -> Result<ContentControlsSnapshot, ExportError> {
-    snapshot(envelope, &SourceParts::new(parts.to_vec()), options, None)
+    let parts = package_parts(&envelope, parts);
+    snapshot(envelope, &parts, options, None)
 }
 
 /// The controls of a parsed package that match `query` exactly.
@@ -1612,10 +1613,14 @@ pub fn find_package_content_controls(
     query: &ContentControlQuery,
     options: &ContentControlsOptions,
 ) -> Result<ContentControlsSnapshot, ExportError> {
-    snapshot(
-        envelope,
-        &SourceParts::new(parts.to_vec()),
-        options,
-        Some(query),
-    )
+    let parts = package_parts(&envelope, parts);
+    snapshot(envelope, &parts, options, Some(query))
+}
+
+fn package_parts(
+    envelope: &docx_parse::S9WireEnvelope,
+    parts: &[(String, Vec<u8>)],
+) -> SourceParts {
+    let limits = docx_parse::ParseLimits::default();
+    SourceParts::for_envelope(parts.to_vec(), envelope, &limits)
 }

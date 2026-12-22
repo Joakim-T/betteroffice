@@ -334,7 +334,8 @@ fn read1_n3_reserves_ids_without_parsing_note_targets() {
         ..docx_parse::ParseLimits::default()
     };
     seed_from_docx_with_generation_and_limits(&doc, &bytes, "read1-n3", &limits).unwrap();
-    suggest_insertion(&doc, "41:2");
+    assert!(doc.story_len("fn:1").is_err());
+    suggest_insertion(&doc, "41:1");
     let xml = saved_document_xml(&doc);
     assert!(xml.contains(r#"<w:ins w:id="11" w:author="Ada""#), "{xml}");
 }
@@ -378,7 +379,8 @@ fn read1_u1_reserves_ids_from_all_parts_and_prefixes() {
             ),
         ],
     );
-    suggest_insertion(&doc, "41:2");
+    assert!(doc.story_len("fn:1").is_err());
+    suggest_insertion(&doc, "41:1");
     let xml = saved_document_xml(&doc);
     assert!(
         xml.contains(r#"<w:ins w:id="1000" w:author="Ada""#),
@@ -399,7 +401,8 @@ fn suggested_insertion_reserves_id_from_non_default_footnotes_target() {
             ),
         )],
     );
-    suggest_insertion(&doc, "41:1");
+    assert!(doc.story_len("fn:1").is_ok());
+    suggest_insertion(&doc, "41:2");
     let xml = saved_document_xml(&doc);
     assert!(xml.contains(r#"<w:ins w:id="2" w:author="Ada""#), "{xml}");
 }
@@ -996,6 +999,34 @@ fn projects_each_root_as_the_matching_part_of_the_document() {
     assert_eq!(document.session_revision_placeholders, placeholders);
     assert_eq!(document.created_list_sites, sites);
     assert_eq!(document.deferred, deferred);
+}
+
+#[test]
+fn suggestions_in_the_body_a_header_and_a_note_save_under_distinct_ids() {
+    let doc = seeded_with_auxiliary_stories();
+    let ctx = EditCtx::local("Ada", "2026-09-24T00:00:00Z").suggesting();
+    for story in ["fn:1", "body", "hf:header1"] {
+        doc.insert_text(&ctx, Position::new(story, 0), "New ", FormatPolicy::Inherit)
+            .unwrap();
+    }
+    let saved_ids = || {
+        let parts = ooxml_opc::unzip_parts(&doc.save_docx().unwrap().bytes).unwrap();
+        [
+            "word/document.xml",
+            "word/header1.xml",
+            "word/footnotes.xml",
+        ]
+        .map(|path| {
+            let (_, xml) = parts.iter().find(|(name, _)| name == path).unwrap();
+            let xml = std::str::from_utf8(xml).unwrap();
+            let (_, tail) = xml.split_once(r#"<w:ins w:id=""#).expect(path);
+            tail.split_once('"').unwrap().0.parse::<u32>().unwrap()
+        })
+    };
+    let ids = saved_ids();
+    assert_eq!(BTreeSet::from(ids).len(), 3, "{ids:?}");
+    assert!(ids.iter().all(|id| *id > 0 && *id <= i32::MAX as u32));
+    assert_eq!(saved_ids(), ids);
 }
 
 #[cfg(debug_assertions)]

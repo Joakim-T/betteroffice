@@ -41,6 +41,9 @@ pub struct ProjectionRevisionIds {
     pub deletion: Option<f64>,
 }
 
+/// How many handles of revisions no story holds any more a session keeps before renumbering.
+const MAX_STALE_HANDLES: u64 = 1024;
+
 type Override<T> = Option<Option<T>>;
 
 fn deserialize_override<'de, D, T>(deserializer: D) -> Result<Override<T>, D::Error>
@@ -238,6 +241,8 @@ struct SourceCache {
     envelope: Arc<S9WireEnvelope>,
     roots: OnceLock<BTreeMap<String, SourceRoot>>,
     stories: BTreeMap<String, Arc<SourceStory>>,
+    /// The indexed sources of the live header, footer and note roots, each with the root it came from.
+    live_stories: BTreeMap<String, (String, Arc<SourceStory>)>,
     materialize_media: bool,
     media: Option<Arc<docx_parse::media::MediaTable>>,
     materialized_document: Option<Arc<S9DocumentWire>>,
@@ -249,6 +254,7 @@ impl SourceCache {
             envelope,
             roots: OnceLock::new(),
             stories: BTreeMap::new(),
+            live_stories: BTreeMap::new(),
             materialize_media,
             media: None,
             materialized_document: None,
@@ -329,6 +335,33 @@ impl SourceCache {
         let source = Arc::new(source);
         self.stories.insert(id.to_owned(), Arc::clone(&source));
         Ok(source)
+    }
+
+    /// The source of live root `id`, keyed as its session story; `source_id` names an alias when
+    /// the package holds the part only under that one.
+    fn live_story(
+        &mut self,
+        doc: &EditingDoc,
+        id: &str,
+        source_id: &str,
+    ) -> Result<Arc<SourceStory>, ProjectionError> {
+        if id == "body" {
+            return self.story(doc, id);
+        }
+        if let Some((from, story)) = self.live_stories.get(id)
+            && from == source_id
+        {
+            return Ok(Arc::clone(story));
+        }
+        let mut story = SourceStory {
+            blocks: self.story(doc, source_id)?.blocks.clone(),
+            ..SourceStory::default()
+        };
+        story.index(id);
+        let story = Arc::new(story);
+        self.live_stories
+            .insert(id.to_owned(), (source_id.to_owned(), Arc::clone(&story)));
+        Ok(story)
     }
 }
 
@@ -433,22 +466,47 @@ pub(crate) struct ProjectionCache {
     source_is_ready: bool,
     generation: Option<String>,
     aliases: crate::header_footer::ProjectionAliases,
-    styles: Option<(
-        Override<docx_parse::styles::StyleDefinitions>,
-        RunInheritance,
-    )>,
-    theme: Option<Override<docx_parse::theme::Theme>>,
-    sections: Option<bool>,
-    body_source_index: Option<Arc<SourceIndex>>,
+    live: Option<LiveInputs>,
+    /// Shared by every root, so a cached story and a fresh one never give two revisions one handle.
+    save_revision_ids: SaveRevisionIds,
+    /// The last handle `save_revision_ids` gave, and so how many it holds.
+    last_handle: u64,
     stories: BTreeMap<String, CachedStory>,
+}
+
+/// What a story projected from the session reads besides its own content and markers.
+struct LiveInputs {
+    styles: Override<docx_parse::styles::StyleDefinitions>,
+    theme: Override<docx_parse::theme::Theme>,
+    has_sections: bool,
+    holds_comments: bool,
+    source_index: Option<Arc<SourceIndex>>,
+    inheritance: RunInheritance,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoryMode {
+    /// The source blocks, with a deferral naming the root.
+    Retained,
+    Live {
+        native_save: bool,
+    },
+}
+
+/// Where a root's projected blocks come from.
+enum RootContent<'a> {
+    Replaced(&'a [BlockContent]),
+    Retained,
+    /// The session, over the source blocks of the named root.
+    Live(&'a str),
 }
 
 struct CachedStory {
     revision: u64,
     markers_revision: u64,
-    native_save: bool,
+    mode: StoryMode,
+    source_id: String,
     projection: StoryProjection,
-    save_revision_ids: Option<Arc<SaveRevisionIds>>,
 }
 
 type PackageProjection = (
@@ -520,9 +578,93 @@ impl ProjectionCache {
 
     pub(crate) fn invalidate_stories(&mut self) {
         self.stories.clear();
-        self.styles = None;
-        self.theme = None;
-        self.sections = None;
+        self.live = None;
+        self.reset_save_revision_ids();
+    }
+
+    /// Restarts the handles, which no cached story may then hold.
+    fn reset_save_revision_ids(&mut self) {
+        self.stories
+            .retain(|_, story| story.mode != StoryMode::Live { native_save: true });
+        self.save_revision_ids = SaveRevisionIds::default();
+        self.last_handle = 0;
+    }
+
+    /// Restarts the handles once most belong to revisions gone from the session; `held` are those
+    /// the native projection just made holds, every one it added included.
+    fn trim_save_revision_ids(&mut self, held: &BTreeSet<u64>) {
+        self.last_handle = self.last_handle.max(held.last().copied().unwrap_or(0));
+        if self.last_handle > 2 * held.len() as u64 + MAX_STALE_HANDLES {
+            self.reset_save_revision_ids();
+        }
+    }
+
+    /// Drops the live stories cached under inputs other than the current ones.
+    fn refresh_live_inputs(
+        &mut self,
+        doc: &EditingDoc,
+        txn: &Transaction<'_>,
+        input: &ProjectionInput,
+    ) -> Result<(), ProjectionError> {
+        let envelope = Arc::clone(&self.source()?.envelope);
+        let package = &envelope.document.package;
+        let has_sections = input
+            .host
+            .sections
+            .as_ref()
+            .map_or(package.document.sections.is_some(), Option::is_some)
+            || input.host.final_section_properties.as_ref().map_or(
+                package.document.final_section_properties.is_some(),
+                Option::is_some,
+            );
+        let source_metadata = doc.source_metadata();
+        let holds_comments = markers_dispatch::holds_comments(txn, source_metadata.as_deref());
+        let source_index = match doc.source.lock().unwrap().as_ref() {
+            Some(SourcePackage::Ready(index)) => Some(Arc::clone(index)),
+            _ => None,
+        };
+        let same_index = |previous: &Option<Arc<SourceIndex>>| match (previous, &source_index) {
+            (Some(previous), Some(current)) => Arc::ptr_eq(previous, current),
+            (None, None) => true,
+            _ => false,
+        };
+        if self.live.as_ref().is_some_and(|live| {
+            live.styles == input.host.styles
+                && live.theme == input.host.theme
+                && live.has_sections == has_sections
+                && live.holds_comments == holds_comments
+                && same_index(&live.source_index)
+        }) {
+            return Ok(());
+        }
+        self.stories
+            .retain(|_, story| story.mode == StoryMode::Retained);
+        let inheritance = match self.live.take() {
+            Some(live) if live.styles == input.host.styles => live.inheritance,
+            _ => match &source_metadata {
+                Some(metadata) if input.host.styles.is_none() => metadata.projection_inheritance(),
+                _ => {
+                    let definitions = input
+                        .host
+                        .styles
+                        .as_ref()
+                        .unwrap_or(&package.styles)
+                        .as_ref()
+                        .map(json_value)
+                        .transpose()?;
+                    RunInheritance::new(definitions.as_ref())
+                }
+            },
+        };
+        self.live = Some(LiveInputs {
+            styles: input.host.styles.clone(),
+            theme: input.host.theme.clone(),
+            has_sections,
+            holds_comments,
+            source_index,
+            inheritance,
+        });
+        Ok(())
     }
 
     fn begin_generation(&mut self, generation: Option<String>) {
@@ -531,6 +673,7 @@ impl ProjectionCache {
             self.invalidate_stories();
             if let Some(Ok(source)) = &mut self.source {
                 source.stories.clear();
+                source.live_stories.clear();
                 source.materialized_document = None;
             }
         }
@@ -547,6 +690,8 @@ struct ProjectionContext<'a, 'doc> {
     markers: &'a MarkerIndex,
     source_index: Option<&'a SourceIndex>,
     source_metadata: Option<&'a SourceMetadata>,
+    /// Whether the session or its source holds a comment.
+    holds_comments: bool,
     native_save: bool,
     inheritance: &'a mut RunInheritance,
     theme: &'a docx_parse::theme::Theme,
@@ -554,6 +699,16 @@ struct ProjectionContext<'a, 'doc> {
 }
 
 impl ProjectionContext<'_, '_> {
+    /// Whether a native save projects `story` as a root, whose source it retains.
+    fn saves_root(&self, story: &str) -> bool {
+        self.native_save && root_id(story)
+    }
+
+    /// [`Self::saves_root`] for a header, footer or note.
+    fn saves_auxiliary_root(&self, story: &str) -> bool {
+        story != "body" && self.saves_root(story)
+    }
+
     #[allow(dead_code)]
     fn project_content_story(
         &mut self,
@@ -575,6 +730,7 @@ impl ProjectionContext<'_, '_> {
             markers: self.markers,
             source_index: self.source_index,
             source_metadata: self.source_metadata,
+            holds_comments: self.holds_comments,
             native_save: self.native_save,
             inheritance: self.inheritance,
             theme: self.theme,
@@ -749,6 +905,12 @@ fn validate_root(id: &str) -> Result<(), ProjectionError> {
         )));
     }
     Ok(())
+}
+
+/// The `numId` a native save projection gives the created list `key` until the save numbers it;
+/// negative, as no numbering instance is.
+pub(crate) fn created_list_placeholder(key: &str) -> f64 {
+    -(markers_dispatch::fnv53(key) as f64) - 1.0
 }
 
 /// The run properties an export writes for a run with `attrs` in the paragraph of pilcrow
@@ -926,6 +1088,13 @@ impl EditingDoc {
         Ok((output, source, ids.unwrap_or_default()))
     }
 
+    /// The parsed source package of the last projection.
+    pub(crate) fn projected_source(&self) -> Option<Arc<S9WireEnvelope>> {
+        let cache = self.projection.lock().unwrap();
+        let source = cache.source.as_ref()?.as_ref().ok()?;
+        Some(Arc::clone(&source.envelope))
+    }
+
     fn project_package(
         &self,
         input: &ProjectionInput,
@@ -940,24 +1109,30 @@ impl EditingDoc {
         cache.prepare_source(self)?;
         cache.begin_generation(projection_generation(&txn));
         let aliases = cache.aliases.active_aliases(self, &txn);
+        let edited = if native_save && input.root_stories.is_none() {
+            self.edited_story_roots(&txn)
+        } else {
+            BTreeSet::new()
+        };
         let (mut document, envelope) = {
             let source = cache.source()?;
             (source.document(self)?, Arc::clone(&source.envelope))
         };
         apply_host_metadata(&mut document, &input.host);
         let mut projections = BTreeMap::new();
-        let mut save_revision_ids = None;
+        let mut live = BTreeSet::new();
         {
             let mut roots = BTreeMap::new();
             for (id, kind, blocks) in auxiliary_roots(&document.package) {
                 let canonical = aliases.get(&id).unwrap_or(&id);
                 let overridden = input.host.replaces_auxiliary(Some(kind), &id);
                 let source = (overridden || canonical != &id).then_some(blocks);
+                let editable = !overridden && edited.contains(canonical);
                 let entry = roots
                     .entry(canonical.clone())
-                    .or_insert_with(|| (id.clone(), source));
+                    .or_insert_with(|| (id.clone(), source, editable));
                 if &entry.0 != canonical && (canonical == &id || id < entry.0) {
-                    *entry = (id, source);
+                    *entry = (id, source, editable);
                 }
             }
             let source = cache.source()?;
@@ -969,19 +1144,24 @@ impl EditingDoc {
                 {
                     roots
                         .entry(id.clone())
-                        .or_insert_with(|| (id.clone(), None));
+                        .or_insert_with(|| (id.clone(), None, false));
                 }
             }
             cache.stories.retain(|id, _| roots.contains_key(id));
             for id in input.root_stories.iter().flatten() {
                 cache.stories.remove(aliases.get(id).unwrap_or(id));
             }
-            for (id, (_, blocks)) in roots {
-                let (projection, ids) =
-                    self.project_root(&mut cache, &txn, &id, input, blocks, native_save)?;
-                if id == "body" {
-                    save_revision_ids = ids;
-                }
+            for (id, (source_id, blocks, editable)) in roots {
+                let content = if id == "body" {
+                    RootContent::Live("body")
+                } else if editable && crate::story_text(&txn, &id).is_some() {
+                    live.insert(id.clone());
+                    RootContent::Live(&source_id)
+                } else {
+                    blocks.map_or(RootContent::Retained, RootContent::Replaced)
+                };
+                let projection =
+                    self.project_root(&mut cache, &txn, &id, input, content, native_save)?;
                 projections.insert(id, projection);
             }
         }
@@ -989,12 +1169,19 @@ impl EditingDoc {
             &mut document,
             &projections,
             &aliases,
+            &live,
             input.host.sections.is_some(),
         )?;
         let mut side_tables = StoryProjection::default();
         for projection in projections.values() {
             side_tables.append_side_tables(projection);
         }
+        let save_revision_ids = native_save.then(|| {
+            let held = &side_tables.session_revision_placeholders;
+            let ids = Arc::new(cache.save_revision_ids.held_by(held));
+            cache.trim_save_revision_ids(held);
+            ids
+        });
         Ok((
             ProjectionOutput {
                 document,
@@ -1059,8 +1246,12 @@ impl EditingDoc {
         }
         let override_blocks =
             override_blocks.or_else(|| alternate.as_ref().map(|story| story.blocks.as_slice()));
-        let (mut projection, _) =
-            self.project_root(&mut cache, &txn, id, input, override_blocks, false)?;
+        let content = match override_blocks {
+            Some(blocks) => RootContent::Replaced(blocks),
+            None if id == "body" => RootContent::Live("body"),
+            None => RootContent::Retained,
+        };
+        let mut projection = self.project_root(&mut cache, &txn, id, input, content, false)?;
         projection.story_id = story_id.to_owned();
         Ok(projection)
     }
@@ -1071,40 +1262,20 @@ impl EditingDoc {
         txn: &Transaction<'_>,
         id: &str,
         input: &ProjectionInput,
-        override_blocks: Option<&[BlockContent]>,
+        content: RootContent<'_>,
         native_save: bool,
-    ) -> Result<(StoryProjection, Option<Arc<SaveRevisionIds>>), ProjectionError> {
-        if let Some(blocks) = override_blocks {
-            return Ok((stories_aux_dispatch::project_root(id, blocks), None));
-        }
-        let body = id == "body";
-        let envelope = Arc::clone(&cache.source()?.envelope);
-        let package = &envelope.document.package;
-        let has_sections = input
-            .host
-            .sections
-            .as_ref()
-            .map_or(package.document.sections.is_some(), Option::is_some)
-            || input.host.final_section_properties.as_ref().map_or(
-                package.document.final_section_properties.is_some(),
-                Option::is_some,
-            );
-        if body {
-            let source = self.source.lock().unwrap();
-            let source_index = match source.as_ref() {
-                Some(SourcePackage::Ready(index)) => Some(index),
-                _ => None,
-            };
-            let same = match (&cache.body_source_index, source_index) {
-                (Some(previous), Some(current)) => Arc::ptr_eq(previous, current),
-                (None, None) => true,
-                _ => false,
-            };
-            if !same {
-                cache.stories.remove(id);
-                cache.body_source_index = source_index.cloned();
+    ) -> Result<StoryProjection, ProjectionError> {
+        let (mode, source_id) = match content {
+            RootContent::Replaced(blocks) => {
+                return Ok(stories_aux_dispatch::project_root(id, blocks));
             }
-        }
+            RootContent::Retained => (StoryMode::Retained, id),
+            RootContent::Live(source_id) => {
+                cache.refresh_live_inputs(self, txn, input)?;
+                (StoryMode::Live { native_save }, source_id)
+            }
+        };
+        let live = mode != StoryMode::Retained;
         let revision = self
             .story_revisions
             .lock()
@@ -1115,88 +1286,65 @@ impl EditingDoc {
             .unwrap_or_default();
         let markers = self.projection_markers.lock().unwrap();
         let markers_revision = markers.revision(id);
-        let cacheable = input.root_stories.is_none() && (!body || input.revision_ids.is_empty());
-        let same_styles = body
-            && cache
-                .styles
-                .as_ref()
-                .is_some_and(|(styles, _)| *styles == input.host.styles);
-        let same_theme = body && cache.theme.as_ref() == Some(&input.host.theme);
+        let cacheable = input.root_stories.is_none() && (!live || input.revision_ids.is_empty());
         if cacheable
-            && (!body || (same_styles && same_theme && cache.sections == Some(has_sections)))
             && let Some(cached) = cache.stories.get(id)
             && cached.revision == revision
             && cached.markers_revision == markers_revision
-            && (!body || cached.native_save == native_save)
+            && cached.mode == mode
+            && cached.source_id == source_id
         {
-            return Ok((cached.projection.clone(), cached.save_revision_ids.clone()));
+            return Ok(cached.projection.clone());
         }
 
-        let source = cache.source()?.story(self, id)?;
-        let mut save_revision_ids = (body && native_save).then(SaveRevisionIds::default);
-        let projection = if body {
+        let projection = if live {
             cache.stories.remove(id);
+            let source = cache.source()?;
+            let envelope = Arc::clone(&source.envelope);
+            let source = source.live_story(self, id, source_id)?;
             let source_metadata = self.source_metadata();
-            if !same_styles {
-                let inheritance = if input.host.styles.is_none()
-                    && let Some(metadata) = &source_metadata
-                {
-                    metadata.projection_inheritance()
-                } else {
-                    let definitions = input
-                        .host
-                        .styles
-                        .as_ref()
-                        .unwrap_or(&package.styles)
-                        .as_ref()
-                        .map(json_value)
-                        .transpose()?;
-                    RunInheritance::new(definitions.as_ref())
-                };
-                cache.styles = Some((input.host.styles.clone(), inheritance));
-            }
-            cache.theme = Some(input.host.theme.clone());
-            cache.sections = Some(has_sections);
+            let inputs = cache.live.as_mut().expect("live inputs refreshed");
             let default_theme = docx_parse::theme::Theme::default();
             let theme = input
                 .host
                 .theme
                 .as_ref()
-                .map_or(Some(&package.theme), Option::as_ref)
+                .map_or(Some(&envelope.document.package.theme), Option::as_ref)
                 .unwrap_or(&default_theme);
             let mut context = ProjectionContext {
                 doc: self,
                 txn,
                 input,
-                save_revision_ids: save_revision_ids.as_mut(),
+                save_revision_ids: native_save.then_some(&mut cache.save_revision_ids),
                 source: &source,
-                package_body_has_sections: has_sections,
-                source_index: cache.body_source_index.as_deref(),
+                package_body_has_sections: inputs.has_sections,
+                source_index: inputs.source_index.as_deref(),
                 source_metadata: source_metadata.as_deref(),
+                holds_comments: inputs.holds_comments,
                 native_save,
-                inheritance: &mut cache.styles.as_mut().expect("style resolver initialized").1,
+                inheritance: &mut inputs.inheritance,
                 theme,
                 markers: &markers,
                 visiting: BTreeSet::from([id.to_owned()]),
             };
             story::project(&mut context, id, StoryState::default())?
         } else {
+            let source = cache.source()?.story(self, id)?;
             stories_aux_dispatch::project_root(id, &source.blocks)
         };
-        let save_revision_ids = save_revision_ids.map(Arc::new);
         if cacheable {
             cache.stories.insert(
                 id.to_owned(),
                 CachedStory {
                     revision,
                     markers_revision,
-                    native_save,
+                    mode,
+                    source_id: source_id.to_owned(),
                     projection: projection.clone(),
-                    save_revision_ids: save_revision_ids.clone(),
                 },
             );
         }
-        Ok((projection, save_revision_ids))
+        Ok(projection)
     }
 
     #[cfg(debug_assertions)]
@@ -1302,6 +1450,7 @@ fn assemble_stories(
     document: &mut S9DocumentWire,
     stories: &BTreeMap<String, StoryProjection>,
     aliases: &BTreeMap<String, String>,
+    live: &BTreeSet<String>,
     override_sections: bool,
 ) -> Result<(), ProjectionError> {
     let package = &mut document.package;
@@ -1340,7 +1489,13 @@ fn assemble_stories(
         ("en", &mut package.endnotes),
     ] {
         for note in notes.iter_mut().flatten() {
-            if let Some(story) = stories.get(&format!("{prefix}:{}", note.id)) {
+            let id = format!("{prefix}:{}", note.id);
+            if let Some(story) = stories.get(&id) {
+                // The writer emits retained note XML in place of the content.
+                if live.contains(&id) && note.content != story.blocks {
+                    note.verbatim_xml = None;
+                    note.source_ordinal = None;
+                }
                 note.content.clone_from(&story.blocks);
             }
         }
@@ -1943,6 +2098,411 @@ mod tests {
                 .iter()
                 .any(|entry| { entry.kind == "commentRanges" })
         );
+    }
+
+    /// Headers (one part under `header`, and `alias` when asked), a footer and two footnotes.
+    fn seeded_auxiliary_roots(alias: bool) -> EditingDoc {
+        const TYPE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const WORD: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        const MIME: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml";
+        let (alias_reference, alias_relationship) = if alias {
+            (
+                r#"<w:headerReference w:type="first" r:id="alias"/>"#,
+                format!(r#"<Relationship Id="alias" Type="{TYPE}/header" Target="header.xml"/>"#),
+            )
+        } else {
+            ("", String::new())
+        };
+        let note = |id: u32, text: &str| {
+            format!(
+                r#"<w:footnote w:id="{id}"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t>{text}</w:t></w:r></w:p><w:p><w:r><w:t>{text} end</w:t></w:r></w:p></w:footnote>"#
+            )
+        };
+        seeded_parts([
+            (
+                "[Content_Types].xml",
+                &format!(
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="{MIME}.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="{MIME}.styles+xml"/><Override PartName="/word/header.xml" ContentType="{MIME}.header+xml"/><Override PartName="/word/footer.xml" ContentType="{MIME}.footer+xml"/><Override PartName="/word/footnotes.xml" ContentType="{MIME}.footnotes+xml"/></Types>"#
+                ),
+            ),
+            (
+                "_rels/.rels",
+                &format!(
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="main" Type="{TYPE}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                ),
+            ),
+            (
+                "word/_rels/document.xml.rels",
+                &format!(
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="styles" Type="{TYPE}/styles" Target="styles.xml"/><Relationship Id="header" Type="{TYPE}/header" Target="header.xml"/>{alias_relationship}<Relationship Id="footer" Type="{TYPE}/footer" Target="footer.xml"/><Relationship Id="notes" Type="{TYPE}/footnotes" Target="footnotes.xml"/></Relationships>"#
+                ),
+            ),
+            (
+                "word/document.xml",
+                &format!(
+                    r#"<w:document xmlns:w="{WORD}" xmlns:r="{TYPE}"><w:body><w:p><w:r><w:t>Body</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="header"/>{alias_reference}<w:footerReference w:type="default" r:id="footer"/></w:sectPr></w:body></w:document>"#
+                ),
+            ),
+            (
+                "word/styles.xml",
+                &format!(
+                    r#"<w:styles xmlns:w="{WORD}"><w:style w:type="paragraph" w:styleId="Header"><w:name w:val="header"/><w:rPr><w:b/></w:rPr></w:style></w:styles>"#
+                ),
+            ),
+            (
+                "word/header.xml",
+                &format!(
+                    r#"<w:hdr xmlns:w="{WORD}"><w:p><w:pPr><w:pStyle w:val="Header"/></w:pPr><w:r><w:t>Header</w:t></w:r></w:p></w:hdr>"#
+                ),
+            ),
+            (
+                "word/footer.xml",
+                &format!(
+                    r#"<w:ftr xmlns:w="{WORD}"><w:p><w:r><w:t>Footer</w:t></w:r></w:p></w:ftr>"#
+                ),
+            ),
+            (
+                "word/footnotes.xml",
+                &format!(
+                    r#"<w:footnotes xmlns:w="{WORD}">{}{}</w:footnotes>"#,
+                    note(1, "One"),
+                    note(2, "Two")
+                ),
+            ),
+        ])
+    }
+
+    fn reviewer() -> crate::EditCtx {
+        crate::EditCtx::local("Ada", "2026-09-24T00:00:00Z")
+    }
+
+    fn insert(doc: &EditingDoc, ctx: &crate::EditCtx, story: &str, text: &str) -> Vec<String> {
+        doc.insert_text(
+            ctx,
+            crate::Position::new(story, 0),
+            text,
+            crate::FormatPolicy::Inherit,
+        )
+        .unwrap()
+        .revision_ids
+    }
+
+    fn native(
+        doc: &EditingDoc,
+        input: &ProjectionInput,
+    ) -> (ProjectionOutput, Arc<SaveRevisionIds>) {
+        let (output, _, ids) = doc.project_document_for_native_save(input).unwrap();
+        (output, ids)
+    }
+
+    /// Every story's blocks by root, in package order.
+    fn root_blocks(package: &S9PackageWire) -> Vec<(String, &[BlockContent])> {
+        std::iter::once(("body".to_owned(), package.document.content.as_slice()))
+            .chain(auxiliary_roots(package).map(|(id, _, blocks)| (id, blocks)))
+            .collect()
+    }
+
+    fn blocks_of<'a>(package: &'a S9PackageWire, root: &str) -> &'a [BlockContent] {
+        root_blocks(package)
+            .into_iter()
+            .find_map(|(id, blocks)| (id == root).then_some(blocks))
+            .unwrap()
+    }
+
+    /// The change ids of the blocks' own paragraphs, a session one as its revision id.
+    fn change_ids(blocks: &[BlockContent], ids: &SaveRevisionIds) -> Vec<String> {
+        blocks
+            .iter()
+            .filter_map(|block| match block {
+                BlockContent::Paragraph(paragraph) => Some(paragraph),
+                _ => None,
+            })
+            .flat_map(|paragraph| {
+                paragraph
+                    .content
+                    .iter()
+                    .filter_map(|content| match content {
+                        ParagraphContent::Tracked(change) => Some(change.info.id),
+                        _ => None,
+                    })
+                    .chain(paragraph.p_pr_ins.as_ref().map(|info| info.id))
+                    .chain(paragraph.p_pr_del.as_ref().map(|info| info.id))
+            })
+            .map(|id| {
+                ids.revision(id)
+                    .map_or_else(|| id.to_string(), str::to_owned)
+            })
+            .collect()
+    }
+
+    /// A native projection without its handle numbers, which a cache may have given earlier.
+    fn native_view(doc: &EditingDoc, input: &ProjectionInput) -> String {
+        let (output, ids) = native(doc, input);
+        let roots: Vec<_> = root_blocks(&output.document.package)
+            .into_iter()
+            .map(|(id, blocks)| (id, format!("{blocks:?}"), change_ids(blocks, &ids)))
+            .collect();
+        format!(
+            "{roots:?} {:?} {:?} {}",
+            output.deferred,
+            output.paragraph_session_keys,
+            output.session_revision_placeholders.len()
+        )
+    }
+
+    fn retained_roots(output: &ProjectionOutput) -> Vec<&str> {
+        output
+            .deferred
+            .iter()
+            .filter(|entry| matches!(entry.kind.as_str(), "headerFooterStory" | "noteStory"))
+            .map(|entry| entry.story_id.as_str())
+            .collect()
+    }
+
+    fn note_mark_count(blocks: &[BlockContent]) -> usize {
+        blocks
+            .iter()
+            .map(|block| match block {
+                BlockContent::Paragraph(paragraph) => fields_dispatch::note_marks(paragraph),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_native_projection_reads_edited_roots_and_keeps_the_others_as_source() {
+        let doc = seeded_auxiliary_roots(false);
+        let input = ProjectionInput::default();
+        let source = doc.project_document(&input).unwrap().document;
+        insert(&doc, &reviewer(), "hf:header", "New ");
+        insert(&doc, &reviewer(), "fn:2", "New ");
+
+        let (output, _) = native(&doc, &input);
+        let package = &output.document.package;
+        assert_eq!(retained_roots(&output), ["fn:1", "hf:footer"]);
+        for root in ["fn:1", "hf:footer"] {
+            assert_eq!(blocks_of(package, root), blocks_of(&source.package, root));
+        }
+        for (root, text) in [("hf:header", "New Header"), ("fn:2", "New Two")] {
+            let BlockContent::Paragraph(paragraph) = &blocks_of(package, root)[0] else {
+                panic!("expected a paragraph");
+            };
+            assert!(docx_parse::document::get_paragraph_text(paragraph).ends_with(text));
+            assert!(paragraph.source_ordinal.is_some());
+        }
+        assert_eq!(note_mark_count(blocks_of(package, "fn:2")), 1);
+        assert!(
+            !output
+                .deferred
+                .iter()
+                .any(|entry| entry.kind == "noteMarks")
+        );
+
+        let browser = doc.project_document(&input).unwrap();
+        for root in ["hf:header", "hf:footer", "fn:1", "fn:2"] {
+            assert_eq!(
+                blocks_of(&browser.document.package, root),
+                blocks_of(&source.package, root)
+            );
+        }
+        assert_eq!(retained_roots(&browser).len(), 4);
+    }
+
+    #[test]
+    fn undoing_the_only_edit_of_a_root_retains_its_source_again() {
+        let doc = seeded_auxiliary_roots(false);
+        let input = ProjectionInput::default();
+        insert(&doc, &reviewer(), "body", "New ");
+        let before = native_view(&doc, &input);
+        insert(&doc, &reviewer(), "hf:header", "New ");
+        assert_ne!(native_view(&doc, &input), before);
+        doc.delete_range(&reviewer(), crate::StoryRange::new("hf:header", 0, 4))
+            .unwrap();
+        assert_eq!(native_view(&doc, &input), before);
+    }
+
+    #[test]
+    fn revisions_of_every_root_hold_distinct_handles_through_the_cache() {
+        let doc = seeded_auxiliary_roots(false);
+        let input = ProjectionInput::default();
+        let suggesting = reviewer().suggesting();
+        let mut expected = BTreeMap::new();
+        for root in ["hf:header", "body", "fn:2", "hf:footer"] {
+            let revisions = insert(&doc, &suggesting, root, "New ");
+            assert_eq!(revisions.len(), 1);
+            expected.insert(root, revisions);
+
+            let (output, ids) = native(&doc, &input);
+            assert_eq!(output.session_revision_placeholders.len(), expected.len());
+            for (root, revisions) in &expected {
+                assert_eq!(
+                    &change_ids(blocks_of(&output.document.package, root), &ids),
+                    revisions
+                );
+            }
+            let warm = native_view(&doc, &input);
+            doc.invalidate_projections();
+            assert_eq!(native_view(&doc, &input), warm);
+        }
+    }
+
+    #[test]
+    fn handles_of_vanished_revisions_do_not_pile_up() {
+        let doc = seeded_auxiliary_roots(false);
+        let input = ProjectionInput::default();
+        let suggesting = reviewer().suggesting();
+        let header = insert(&doc, &suggesting, "hf:header", "New ");
+        let before = native_view(&doc, &input);
+        {
+            let mut cache = doc.projection.lock().unwrap();
+            for vanished in 0..2 * MAX_STALE_HANDLES {
+                cache
+                    .save_revision_ids
+                    .placeholder(&format!("9:{vanished}"));
+            }
+        }
+        let body = insert(&doc, &suggesting, "body", "New ");
+        let (output, ids) = native(&doc, &input);
+        let package = &output.document.package;
+        assert!(output.session_revision_placeholders.last() > Some(&MAX_STALE_HANDLES));
+        assert_eq!(change_ids(blocks_of(package, "hf:header"), &ids), header);
+        assert_eq!(change_ids(blocks_of(package, "body"), &ids), body);
+
+        assert_eq!(doc.projection.lock().unwrap().last_handle, 0);
+        let (output, ids) = native(&doc, &input);
+        let package = &output.document.package;
+        assert_eq!(output.session_revision_placeholders, BTreeSet::from([1, 2]));
+        assert_eq!(change_ids(blocks_of(package, "hf:header"), &ids), header);
+        assert_eq!(change_ids(blocks_of(package, "body"), &ids), body);
+        assert_ne!(native_view(&doc, &input), before);
+    }
+
+    #[test]
+    fn cached_roots_follow_every_projection_input() {
+        let doc = seeded_auxiliary_roots(false);
+        let suggesting = reviewer().suggesting();
+        let revision = insert(&doc, &suggesting, "hf:header", "New ").remove(0);
+        insert(&doc, &suggesting, "fn:1", "New ");
+        insert(&doc, &suggesting, "body", "New ");
+        let mut inputs: Vec<_> = [
+            "{}",
+            r#"{"host":{"styles":null}}"#,
+            r#"{"host":{"theme":null}}"#,
+            r#"{"host":{"sections":null,"finalSectionProperties":null}}"#,
+            r#"{"host":{"headers":null}}"#,
+            r#"{"rootStories":["body"]}"#,
+        ]
+        .into_iter()
+        .map(|json| projection_input_json(json).unwrap())
+        .collect();
+        inputs.push(ProjectionInput {
+            revision_ids: BTreeMap::from([(
+                revision,
+                ProjectionRevisionIds {
+                    insertion: Some(777.0),
+                    deletion: None,
+                },
+            )]),
+            ..ProjectionInput::default()
+        });
+        let cold: Vec<_> = inputs
+            .iter()
+            .map(|input| {
+                doc.invalidate_projections();
+                native_view(&doc, input)
+            })
+            .collect();
+        assert_ne!(cold[0], cold[1], "the header inherits its style");
+        assert!(cold[6].contains("777"));
+        for first in &inputs {
+            for (second, expected) in inputs.iter().zip(&cold) {
+                doc.invalidate_projections();
+                native_view(&doc, first);
+                doc.project_document(first).unwrap();
+                assert_eq!(&native_view(&doc, second), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_comment_elsewhere_reprojects_the_cached_roots() {
+        let doc = seeded_auxiliary_roots(false);
+        let input = ProjectionInput::default();
+        insert(&doc, &reviewer(), "body", "New ");
+        native_view(&doc, &input);
+        let holds_comments = |doc: &EditingDoc| {
+            let cache = doc.projection.lock().unwrap();
+            cache.live.as_ref().unwrap().holds_comments
+        };
+        assert!(!holds_comments(&doc));
+        {
+            let mut txn = doc.doc.transact_mut();
+            let header = crate::story_text(&txn, "hf:header").unwrap();
+            let start = crate::sticky_index(&header, &txn, 0, Assoc::After).unwrap();
+            let end = crate::sticky_index(&header, &txn, 1, Assoc::Before).unwrap();
+            let anchor = crate::anchor_value("hf:header", &start, &end);
+            let comments = txn.get_map(crate::COMMENTS).unwrap();
+            let comment = comments.insert(&mut txn, "live", MapPrelim::default());
+            comment.insert(&mut txn, "anchors", Any::Array(Arc::from([anchor])));
+        }
+        let warm = native_view(&doc, &input);
+        assert!(holds_comments(&doc));
+        doc.invalidate_projections();
+        assert_eq!(native_view(&doc, &input), warm);
+    }
+
+    #[test]
+    fn an_aliased_part_projects_its_one_story_under_every_relationship() {
+        let doc = seeded_auxiliary_roots(true);
+        let input = ProjectionInput::default();
+        doc.set_header_footer_aliases(
+            &json!([{
+                "isHeader": true,
+                "partPath": "word/header.xml",
+                "relationshipIds": ["header", "alias"],
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        doc.delete_story("hf:alias").unwrap();
+        let (output, _) = native(&doc, &input);
+        assert!(retained_roots(&output).contains(&"hf:header"));
+
+        let revisions = insert(&doc, &reviewer().suggesting(), "hf:header", "New ");
+        let (output, ids) = native(&doc, &input);
+        assert!(!retained_roots(&output).contains(&"hf:header"));
+        assert_eq!(output.session_revision_placeholders.len(), 1);
+        for root in ["hf:header", "hf:alias"] {
+            assert_eq!(
+                change_ids(blocks_of(&output.document.package, root), &ids),
+                revisions
+            );
+        }
+    }
+
+    #[test]
+    fn unaliased_copies_of_a_part_project_separately() {
+        let doc = seeded_auxiliary_roots(true);
+        insert(&doc, &reviewer(), "hf:alias", "New ");
+        let (output, _) = native(&doc, &ProjectionInput::default());
+        let retained = retained_roots(&output);
+        assert!(retained.contains(&"hf:header"));
+        assert!(!retained.contains(&"hf:alias"));
+    }
+
+    #[test]
+    fn a_note_never_loses_its_number_mark_unreported() {
+        let doc = seeded_auxiliary_roots(false);
+        // "One" and its paragraph mark.
+        doc.delete_range(&reviewer(), crate::StoryRange::new("fn:1", 0, 4))
+            .unwrap();
+        let (output, _) = native(&doc, &ProjectionInput::default());
+        let marks = note_mark_count(blocks_of(&output.document.package, "fn:1"));
+        let deferred = output
+            .deferred
+            .iter()
+            .any(|entry| entry.story_id == "fn:1" && entry.kind == "noteMarks");
+        assert!(marks == 1 || (marks == 0 && deferred), "{marks} {deferred}");
     }
 
     #[test]

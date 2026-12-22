@@ -311,7 +311,8 @@ fn adding_a_comment_saves_the_new_comment() {
 }
 
 #[test]
-fn adding_a_comment_where_its_prefixes_are_unbound_writes_the_part_whole() {
+fn adding_a_comment_where_its_prefixes_are_unbound_binds_them_on_it_alone() {
+    const W14: &str = "xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\"";
     let plain = "<w:comment w:id=\"1\" w:author=\"Plain reviewer\"><w:p><w:r><w:t>Plain</w:t></w:r></w:p></w:comment>";
     let mut parts = ooxml_opc::unzip_parts(&fixture_with_comment_parts(plain, &[])).unwrap();
     let (_, bytes) = parts
@@ -346,6 +347,36 @@ fn adding_a_comment_where_its_prefixes_are_unbound_writes_the_part_whole() {
         request.document.comments.as_ref().unwrap(),
         &mut SerializerContext::new(&request.determinism).unwrap(),
     );
+    let saved = write_docx_s13(request.clone(), &source).unwrap();
+    let original = String::from_utf8(part(&source, "word/comments.xml")).unwrap();
+    let written = String::from_utf8(part(&saved, "word/comments.xml")).unwrap();
+    let close = original.rfind("</w:comments>").unwrap();
+    assert!(written.starts_with(&original[..close]), "{written}");
+    assert!(written.ends_with(&original[close..]), "{written}");
+    let added = &written[close..written.len() - (original.len() - close)];
+    let (opening, _) = added.split_once('>').unwrap();
+    assert!(opening.starts_with("<w:comment w:id=\"2\"") && opening.contains(W14));
+    assert_eq!(written.matches(W14).count(), 1, "{written}");
+    assert_comment_companion_ids(&saved);
+    assert_comment_text(&saved, 1.0, "Plain");
+    assert_comment_text(&saved, 2.0, "Added comment");
+    let reopened = save_request(&saved).document.comments.unwrap();
+    let para_id = reopened[1].para_id.as_deref().unwrap();
+    for path in ["word/commentsExtended.xml", "word/commentsIds.xml"] {
+        let companion = String::from_utf8(part(&saved, path)).unwrap();
+        let row = format!("paraId=\"{para_id}\"");
+        assert_eq!(companion.matches(&row).count(), 1, "{path}: {companion}");
+    }
+
+    // A source comments part the splice does not read is still written whole.
+    let (_, bytes) = parts
+        .iter_mut()
+        .find(|(path, _)| path == "word/comments.xml")
+        .unwrap();
+    *bytes = original
+        .replace("</w:comments>", "<!-- end --></w:comments>")
+        .into_bytes();
+    let source = ooxml_opc::rezip_parts(&parts).unwrap();
     let saved = write_docx_s13(request, &source).unwrap();
     assert_eq!(part(&saved, "word/comments.xml"), expected.as_bytes());
     assert_comment_companion_ids(&saved);

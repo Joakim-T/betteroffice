@@ -242,7 +242,8 @@ impl EditSessionCore {
 
     /// Every comment the session holds, sorted by id:
     /// `[{"id","author","date","done","parentId","body"}, …]`, `parentId`
-    /// null for a top-level comment and `body` the JSON value it was given.
+    /// null for a top-level comment and `body` the JSON value it was given. A cleared body of a
+    /// source comment lists as `[]`; `null` there is a body the state was seeded without.
     pub fn list_comments(&self) -> EngineResult<String> {
         let comments = self
             .engine
@@ -250,7 +251,10 @@ impl EditSessionCore {
             .list_comments()
             .map_err(EngineError::message)?;
         let mut items = Vec::with_capacity(comments.len());
-        for comment in comments {
+        for mut comment in comments {
+            if comment.body == Any::Null && self.engine.doc().seeds_comment_body(&comment.id) {
+                comment.body = Any::Array([].into());
+            }
             items.push(json!({
                 "id": comment.id,
                 "author": comment.author,

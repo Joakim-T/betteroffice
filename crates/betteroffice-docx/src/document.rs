@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 #[cfg(any(feature = "fonts", feature = "raster", feature = "pdf"))]
@@ -13,7 +14,7 @@ use docx_edit::content_controls::{
     ContentControlQuery, ContentControlsOptions, ContentControlsSnapshot,
     find_package_content_controls, list_package_content_controls,
 };
-use docx_edit::save::session::{SessionSaveError, Unsupported};
+use docx_edit::save::session::{SessionSaveOptions, stamp_core_properties};
 use docx_edit::structured::{
     DocxStructuredContent, ExportOptions, MarkdownContent, MarkdownOptions,
     export_package_structured,
@@ -60,6 +61,7 @@ mod text_box_edit;
 /// The product worker's save seed caps (`residentEngineWorker.ts`).
 const SAVE_SEED_MAX_PARAGRAPHS: u32 = 4096;
 const SAVE_SEED_MAX_INFLATED_BYTES: u32 = 16 * 1024 * 1024;
+const STYLES_PART: &str = "word/styles.xml";
 
 pub struct Document {
     /// Inflated package parts retained from open for `save` to reuse.
@@ -80,10 +82,11 @@ pub struct Document {
     session_edits: Vec<SessionEdit>,
     /// The editing session after the last session edit, which the next one continues.
     session_checkpoint: Option<(SessionCheckpoint, Vec<u8>)>,
-    /// The paragraph save plan of the session state the model holds.
-    session_plan: Option<S13ParagraphIds>,
-    /// The writer's input when reading back a splice changed the model.
-    session_write_body: Option<DocumentBody>,
+    /// The verified parts of the session state the model holds.
+    session_write: Option<session::SessionWrite>,
+    /// The styles part of the session state the model was taken from, if the session changed it;
+    /// a model write leaves styles alone.
+    session_styles: Option<(String, Vec<u8>)>,
     empty_insertions: BTreeMap<u32, EmptyInsertion>,
     /// The Yrs client this replica edits as when it collaborates.
     client_id: Option<u64>,
@@ -127,10 +130,9 @@ impl Drop for Document {
     fn drop(&mut self) {
         let (model, baseline) = (self.model.0.take(), self.session_baseline.take());
         let source_body = self.source_body.take();
-        let write_body = self.session_write_body.take();
         let insertions = std::mem::take(&mut self.empty_insertions);
         docx_parse::nesting::with_nesting_stack(self.nesting_depth, || {
-            drop((model, baseline, source_body, write_body, insertions))
+            drop((model, baseline, source_body, insertions))
         });
     }
 }
@@ -218,8 +220,8 @@ impl Document {
                 source_body: None,
                 session_edits: Vec::new(),
                 session_checkpoint: None,
-                session_plan: None,
-                session_write_body: None,
+                session_write: None,
+                session_styles: None,
                 empty_insertions: BTreeMap::new(),
                 client_id: None,
                 emitted_client_clock: AtomicU32::new(0),
@@ -262,7 +264,10 @@ impl Document {
     pub fn model_mut(&mut self) -> &mut DocumentModel {
         if self.dirty == Dirty::Session {
             docx_parse::nesting::with_nesting_stack(self.nesting_depth, || {
-                self.session_write_body = None;
+                self.session_styles = self.session_write.take().and_then(|write| {
+                    let mut parts = write.parts.into_iter();
+                    parts.find(|(path, _)| path.eq_ignore_ascii_case(STYLES_PART))
+                });
                 self.empty_insertions.clear();
             });
         }
@@ -716,33 +721,13 @@ impl Document {
             }
             let determinism = SerializerDeterminism {
                 seed: self.seed.clone(),
-                now: options.now,
+                now: options.now.clone(),
             };
             if self.dirty == Dirty::Session {
-                if options.update_modified_date || options.modified_by.is_some() {
-                    determinism.validate()?;
-                    if !self
-                        .original_parts
-                        .iter()
-                        .any(|(part, _)| part == "docProps/core.xml")
-                    {
-                        return Err(Error::SessionSave(SessionSaveError::Unsupported(
-                            Unsupported::PackageMetadata,
-                        )));
-                    }
-                }
-                let request = self.save_request(
-                    determinism,
-                    options.update_modified_date,
-                    options.modified_by,
-                    self.session_plan.clone(),
-                );
-                let (bytes, report) = write_docx_s13_parts_with_report(
-                    request,
-                    &self.original_parts,
-                    Some(&self.source),
-                )?;
-                return Ok(save_report(bytes, report, false));
+                determinism.validate()?;
+                let write = self.session_write.as_ref().ok_or(Error::SessionConflict)?;
+                let bytes = self.session_package(write, options)?;
+                return Ok(save_report(bytes, write.report.clone(), false));
             }
             if self.dirty == Dirty::Clean
                 && !options.update_modified_date
@@ -772,6 +757,43 @@ impl Document {
         })
     }
 
+    /// The source package with the parts `write` verified, stamped as `options` ask.
+    fn session_package(
+        &self,
+        write: &session::SessionWrite,
+        options: SaveOptions,
+    ) -> Result<Vec<u8>> {
+        let stamped = if options.update_modified_date || options.modified_by.is_some() {
+            let options = SessionSaveOptions {
+                now: options.now,
+                update_modified_date: options.update_modified_date,
+                modified_by: options.modified_by,
+                ..SessionSaveOptions::default()
+            };
+            let limits = session::written_limits(&self.parse_limits);
+            Some(
+                stamp_core_properties(&self.original_parts, &options, &limits)
+                    .map_err(Error::SessionSave)?,
+            )
+        } else {
+            None
+        };
+        let mut parts: Vec<(String, Cow<'_, [u8]>)> = self
+            .original_parts
+            .iter()
+            .map(|(part, bytes)| (part.clone(), Cow::Borrowed(bytes.as_slice())))
+            .collect();
+        for (path, bytes) in write.parts.iter().chain(&stamped) {
+            let bytes = Cow::Borrowed(bytes.as_slice());
+            match parts.iter_mut().find(|(part, _)| part == path) {
+                Some((_, held)) => *held = bytes,
+                None => parts.push((path.clone(), bytes)),
+            }
+        }
+        ooxml_opc::rezip_parts_preserving(&parts, &self.source)
+            .map_err(|error| docx_parse::ParseError::Container(error).into())
+    }
+
     fn save_request(
         &self,
         determinism: SerializerDeterminism,
@@ -779,13 +801,9 @@ impl Document {
         modified_by: Option<String>,
         paragraph_ids: Option<S13ParagraphIds>,
     ) -> S13SaveRequest {
-        let body = match self.dirty {
-            Dirty::Session => self.session_write_body.as_ref().unwrap_or(&self.model.body),
-            _ => &self.model.body,
-        };
         S13SaveRequest {
             determinism,
-            document: Self::with_authored_ids(body.clone(), &self.authored_ids),
+            document: Self::with_authored_ids(self.model.body.clone(), &self.authored_ids),
             header_entries: self.model.headers.clone(),
             footer_entries: self.model.footers.clone(),
             footnotes: self.model.footnotes.clone(),
@@ -2215,7 +2233,7 @@ mod session_save_tests {
         assert_eq!(get_paragraph_text(refreshed), "C");
         document.model_mut();
         assert!(document.empty_insertions.is_empty());
-        assert!(document.session_write_body.is_none());
+        assert!(document.session_write.is_none());
     }
 
     #[test]

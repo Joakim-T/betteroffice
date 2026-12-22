@@ -129,6 +129,15 @@ impl<'a> AuthoredRuns<'a> {
         })
     }
 
+    pub(super) fn has_flow_breaks(&self) -> bool {
+        self.boundaries.iter().any(|boundary| {
+            boundary
+                .breaks
+                .as_ref()
+                .is_some_and(|breaks| !breaks.is_empty())
+        })
+    }
+
     fn sources(&self, live: impl FnOnce() -> String) -> Vec<SourceRun<'_>> {
         if let Some(source) = self.source {
             source_runs(source)

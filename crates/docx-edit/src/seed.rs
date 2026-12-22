@@ -23,9 +23,9 @@ use crate::list_marker::{LEVELS, numbering_level};
 use crate::ops::{paragraph::ParagraphRecord, text::OverlayRun};
 use crate::script_fonts::ScriptFontUse;
 use crate::structured::source::{
-    CellLayout, CommentWrites, DOCUMENT_PART, InlineRecord, InlineSource, Pin, Provenance,
-    RawSource, ReadSource, RelationshipTarget, Relocated, Represented, RowLayout, SourceMerge,
-    SourceParts, Step, TableLayout, Witness, story_root,
+    CellLayout, CommentWrites, DOCUMENT_PART, InlineRecord, InlineSource, NoteParts, Pin,
+    Provenance, RawSource, ReadSource, RelationshipTarget, Relocated, Represented, RowLayout,
+    SourceMerge, SourceParts, Step, TableLayout, Witness, story_root,
 };
 use crate::structured::{BreakType, Revision, RevisionKind, StoryKind};
 use crate::{EditCtx, EditingDoc, RawOp};
@@ -130,7 +130,7 @@ pub(crate) fn seed_cell_edge_spacing(document: &EditingDoc, spacing: Option<(&st
         .expect("a one-entry session update applies");
 }
 
-fn seed_marker(client: u64, key: &'static str, value: Any) -> Vec<u8> {
+pub(crate) fn seed_marker(client: u64, key: &'static str, value: Any) -> Vec<u8> {
     let marker = yrs::Doc::with_client_id(client);
     let root = marker.get_or_insert_map(crate::identity::SESSION);
     let mut marker_txn = marker.transact_mut();
@@ -7680,7 +7680,7 @@ fn visit_story(
                     cursor,
                     context.package_depth,
                 );
-                if story_id == "body" && source {
+                if story_id == context.root && source {
                     let retained = RETAINED_PARAGRAPH_PROPERTIES
                         .into_iter()
                         .filter_map(|key| {
@@ -8319,12 +8319,13 @@ pub(crate) fn parse_docx_with_parts(
 pub(crate) fn parse_docx_with_parts_scanned(
     bytes: &[u8],
 ) -> Result<(docx_parse::S9WireEnvelope, SourceParts, usize), docx_parse::ParseError> {
+    let limits = docx_parse::ParseLimits::default();
     let (envelope, parts, depth) = docx_parse::s9::parse_docx_s9_wire_parts_with_depth(
         bytes,
         docx_parse::S9ParseOptions::default(),
-        &docx_parse::ParseLimits::default(),
+        &limits,
     )?;
-    let mut parts = SourceParts::new(parts);
+    let mut parts = SourceParts::for_envelope(parts, &envelope, &limits);
     parts.scanned_depth = Some(depth);
     Ok((envelope, parts, depth))
 }
@@ -8343,6 +8344,8 @@ struct LoweredDocx {
     roots: Vec<SourceRoot>,
     relationships: Vec<(String, docx_parse::Relationship)>,
     read: ReadSource,
+    /// The source comments as parsed, theme fonts unresolved.
+    comments: Vec<Value>,
     preview_shape_sources: Option<crate::bridge::GroupPictureSources>,
 }
 
@@ -8494,6 +8497,11 @@ fn lower_docx_with(
     let mut script_fonts = ScriptFontUse::new(depth);
     script_fonts.font_table(&envelope.document.package.font_table.fonts);
     let mut parsed = serde_json::to_value(&envelope.document).map_err(|error| error.to_string())?;
+    let comments = array(field(
+        field(field(Some(&parsed), "package"), "document"),
+        "comments",
+    ))
+    .to_vec();
     resolve_seed_font_names(&mut parsed, &envelope.document.package.theme);
     let opaque_total = opaque_xml_bytes(&parsed);
     if opaque_total > OPAQUE_SEED_BUDGET_BYTES {
@@ -8519,8 +8527,10 @@ fn lower_docx_with(
     let mut read = ReadSource::from_package(
         package,
         document_path.unwrap_or(DOCUMENT_PART),
+        &parts.map(|parts| parts.notes.clone()).unwrap_or_default(),
         warnings(&parsed),
     );
+    read.retain_seed_bodies(&comments);
     let (mut context, roots) = lower_package(package, source_json, depth);
     let shape_styles = crate::shape_styles::for_package(package, &context.styles);
     drop(parsed);
@@ -8540,6 +8550,7 @@ fn lower_docx_with(
         roots,
         relationships,
         read,
+        comments,
         preview_shape_sources: None,
     })
 }
@@ -8596,6 +8607,7 @@ fn seed_lowered(
         mut referenced_fonts,
         mut script_fonts,
         mut read,
+        comments,
         preview_shape_sources,
         ..
     } = lowered;
@@ -8656,6 +8668,7 @@ fn seed_lowered(
     if let Some(styles) = shape_styles.as_ref().filter(|_| seed_shape_styles) {
         crate::shape_styles::seed(document, styles);
     }
+    crate::comment_seed::seed(document, &comments, &read.seeded_comments)?;
     let ranges = document
         .apply_raw_seed_batches(batches, &ctx)
         .map_err(|error| error.to_string())?;
@@ -8872,7 +8885,8 @@ pub(crate) fn replica_source(
     depth: usize,
 ) -> Result<(SourceMetadata, SourceIndex, Vec<String>), String> {
     let ids = PackageIds::scan(&parts);
-    let parts = SourceParts::new(parts);
+    let limits = docx_parse::ParseLimits::default();
+    let parts = SourceParts::for_envelope(parts, &envelope, &limits);
     let LoweredDocx {
         mut context,
         referenced_fonts,
@@ -9069,7 +9083,8 @@ fn build_source_index(
     relationships: &[(String, docx_parse::Relationship)],
     paragraphs: Vec<SeededParagraph>,
 ) -> SourceIndex {
-    use crate::structured::source::{COMMENTS_PART, ENDNOTES_PART, FOOTNOTES_PART};
+    use crate::structured::source::COMMENTS_PART;
+    let notes = &parts.notes;
     let document_path = &parts.document;
     let find = |path: &str| {
         parts
@@ -9096,15 +9111,21 @@ fn build_source_index(
             roots: root.into_iter().collect(),
         });
     };
-    for (story_id, source) in source_story_roots(roots, document_path, relationships) {
+    for (story_id, source) in source_story_roots(roots, document_path, notes, relationships) {
         add(
             &source.part_uri,
             source.kind,
             Some((story_id, source.item_id)),
         );
     }
-    add(FOOTNOTES_PART, SourceStoryKind::Footnote, None);
-    add(ENDNOTES_PART, SourceStoryKind::Endnote, None);
+    for (path, kind) in [
+        (&notes.footnotes, SourceStoryKind::Footnote),
+        (&notes.endnotes, SourceStoryKind::Endnote),
+    ] {
+        if let Some(path) = path {
+            add(path, kind, None);
+        }
+    }
     add(COMMENTS_PART, SourceStoryKind::Comment, None);
     SourceIndex::new(
         digest,
@@ -9119,15 +9140,16 @@ fn build_source_index(
 fn source_story_roots<'a>(
     roots: Vec<SourceRoot>,
     document_path: &'a str,
+    notes: &'a NoteParts,
     relationships: &'a [(String, docx_parse::Relationship)],
 ) -> impl Iterator<Item = (String, SourceStory)> + 'a {
-    use crate::structured::source::{COMMENTS_PART, ENDNOTES_PART, FOOTNOTES_PART};
+    use crate::structured::source::COMMENTS_PART;
 
     roots.into_iter().filter_map(move |(story_id, kind, item)| {
         let part_uri = match kind {
             SourceStoryKind::Body => Some(document_path.to_owned()),
-            SourceStoryKind::Footnote => Some(FOOTNOTES_PART.to_owned()),
-            SourceStoryKind::Endnote => Some(ENDNOTES_PART.to_owned()),
+            SourceStoryKind::Footnote => notes.footnotes.clone(),
+            SourceStoryKind::Endnote => notes.endnotes.clone(),
             SourceStoryKind::Comment => Some(COMMENTS_PART.to_owned()),
             SourceStoryKind::Header | SourceStoryKind::Footer => relationships
                 .iter()
@@ -9158,15 +9180,13 @@ pub(crate) fn source_index(
     digest: Option<String>,
 ) -> Result<SourceIndex, String> {
     let digest = digest.unwrap_or_else(|| package_digest(&bytes));
-    let (envelope, parts, _, depth) = parse_docx_package_with_depth(
-        bytes.clone(),
-        digest.clone(),
-        &docx_parse::ParseLimits::default(),
-    )
-    .map_err(|error| error.to_string())?;
+    let limits = docx_parse::ParseLimits::default();
+    let (envelope, parts, _, depth) =
+        parse_docx_package_with_depth(bytes.clone(), digest.clone(), &limits)
+            .map_err(|error| error.to_string())?;
     docx_parse::nesting::with_nesting_stack(depth, || {
         let ids = PackageIds::scan(&parts);
-        let parts = SourceParts::new(parts);
+        let parts = SourceParts::for_envelope(parts, &envelope, &limits);
         let lowered = lower_docx(envelope, None, depth)?;
         Ok(build_source_index(
             bytes,
@@ -9195,7 +9215,7 @@ pub(crate) fn seed_parsed_docx(
     limits: &docx_parse::ParseLimits,
 ) -> Result<SeededFonts, String> {
     let ids = PackageIds::scan(&parts);
-    let parts = SourceParts::new(parts);
+    let parts = SourceParts::for_envelope(parts, &envelope, limits);
     let mut lowered = lower_docx(envelope, Some(&parts), depth)?;
     let mut index = build_source_index(
         bytes,
@@ -9388,9 +9408,11 @@ pub(crate) fn seed_preview_envelope(
     let mut lowered = lower_docx_with(envelope, None, Some(document_path), true, depth)?;
     retain_referenced_body_stories(&mut lowered.context.plans);
     if !connectors.is_empty() {
+        let notes = NoteParts::default();
         let roots = source_story_roots(
             std::mem::take(&mut lowered.roots),
             document_path,
+            &notes,
             &lowered.relationships,
         );
         lowered.preview_shape_sources = Some(

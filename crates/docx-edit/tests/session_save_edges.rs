@@ -172,20 +172,20 @@ fn refuses_save_without_source() {
 }
 
 #[test]
-fn refuses_a_created_list_definition() {
-    let doc = open(&package(&paragraph("10000001", &run("Body")), false, &[]));
+fn a_created_list_no_paragraph_is_on_is_not_written() {
+    let source = package(&paragraph("10000001", &run("Body")), false, &[]);
+    let doc = open(&source);
     let key = &doc.paragraphs("body").unwrap()[0].para_id;
     doc.ensure_list_definition(&EditCtx::local("", ""), "body", key, ListKind::Bullet)
         .unwrap();
 
-    assert!(matches!(
-        doc.save_docx(),
-        Err(SessionSaveError::Unsupported(Unsupported::CreatedLists))
-    ));
+    let saved = doc.save_docx().unwrap();
+    assert!(saved.report.changed_parts.is_empty());
+    assert_eq!(parts(&saved.bytes), parts(&source));
 }
 
 #[test]
-fn refuses_a_style_language_edit() {
+fn refuses_a_style_language_edit_without_a_styles_part() {
     let doc = open(&package(&paragraph("10000001", &run("Body")), false, &[]));
     assert!(
         doc.set_style_language(&EditCtx::local("", ""), None, r#"{"lang":"fr-FR"}"#)
@@ -255,10 +255,16 @@ fn split_final_table_cell() {
     let paragraphs: Value = serde_json::from_str(&session.paragraphs(cell).unwrap()).unwrap();
     assert_eq!(paragraphs.as_array().unwrap().len(), 2);
 
-    assert!(matches!(
-        session.save_docx(&SessionSaveOptions::default()),
-        Err(SessionSaveError::Unsupported(Unsupported::NestedParagraph))
-    ));
+    let saved = session.save_docx(&SessionSaveOptions::default()).unwrap();
+    let doc = open(&saved.bytes);
+    let texts: Vec<_> = doc
+        .paragraphs(cell)
+        .unwrap()
+        .into_iter()
+        .map(|paragraph| paragraph.text)
+        .collect();
+    assert_eq!(texts, ["Cell text", ""]);
+    assert_eq!(doc.paragraphs("body").unwrap()[0].text, "Before table");
 }
 
 #[test]
@@ -475,7 +481,7 @@ fn refuses_fractional_footnote_id() {
 }
 
 #[test]
-fn refuses_removing_a_source_comment() {
+fn removing_the_last_source_comment_leaves_no_trace_of_it() {
     let comments = format!(
         r#"<w:comments {NS}><w:comment w:id="1" w:author="Reviewer">{}</w:comment></w:comments>"#,
         paragraph("10000011", &run("Source comment")),
@@ -483,6 +489,48 @@ fn refuses_removing_a_source_comment() {
     let body = paragraph(
         "10000001",
         r#"<w:commentRangeStart w:id="1"/><w:r><w:t>Body</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r>"#,
+    );
+    let source = package(&body, false, &[("comments.xml", "comments", &comments)]);
+    let doc = open(&source);
+    doc.apply_raw_ops(
+        "body",
+        vec![RawOp::RemoveComment { id: "1".to_owned() }],
+        &EditCtx::local("", ""),
+    )
+    .unwrap();
+
+    let saved = doc.save_docx().unwrap();
+    assert_eq!(saved.report.changed_parts, [COMMENTS, DOCUMENT]);
+    let before = document_xml(&source);
+    assert_eq!(
+        document_xml(&saved.bytes),
+        before.replace(&body, &paragraph("10000001", &run("Body")))
+    );
+    let after = parts(&saved.bytes);
+    let left = std::str::from_utf8(&after[COMMENTS]).unwrap();
+    assert!(
+        !left.contains("<w:comment ") && !left.contains("Source comment"),
+        "{left}"
+    );
+    for (part, bytes) in parts(&source) {
+        if part != COMMENTS && part != DOCUMENT {
+            assert_eq!(after[&part], bytes, "{part}");
+        }
+    }
+    let reopened = open(&saved.bytes);
+    assert!(reopened.list_comments().unwrap().is_empty());
+    assert_eq!(reopened.save_docx().unwrap().bytes, saved.bytes);
+}
+
+#[test]
+fn refuses_removing_a_comment_of_a_malformed_source() {
+    let comments = format!(
+        r#"<w:comments {NS}><w:comment w:id="1" w:author="Reviewer">{}</w:comment></w:comments>"#,
+        paragraph("10000011", &run("Source comment")),
+    );
+    let body = paragraph(
+        "10000001",
+        r#"<w:commentRangeStart w:id="1"/><w:r><w:t>Body</w:t></w:r><w:r><w:commentReference w:id="1"/></w:r>"#,
     );
     let doc = open(&package(
         &body,

@@ -2,7 +2,6 @@
 // Regenerate: bun scripts/api-surface.ts --write docx
 import type { YrsDocxHost, YrsSession } from './index';
 import type { EditSession } from './wasm/index';
-import type { DocumentBody } from '../types/document';
 /** SHA-256 digests of the byte copies {@link prepareDocxBytes} made, by copy. */
 /** @internal */
 export declare const preparedDigests: WeakMap<Uint8Array<ArrayBufferLike>, string>;
@@ -13,7 +12,6 @@ export declare function randomClientId(): number;
  * package `source` it opened. @internal
  */
 export declare function decodeDocxHostJson(json: string, source: Uint8Array): YrsDocxHost;
-export declare function seedDocxCommentMetadata(session: EditSession, comments: DocumentBody['comments']): void;
 export declare function forgetMaterializedSource(session: EditSession): void;
 /** @internal */
 export declare function wrapSession(session: EditSession, clientId: number, opened?: {
